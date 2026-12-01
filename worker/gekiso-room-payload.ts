@@ -122,7 +122,7 @@ const playerShape = shape(
     accuracyProfiles: list(accuracy, 1, 16),
   },
 );
-export const validRoomPlayer = (v: unknown, event: boolean): v is { difficulty: number } =>
+export const validRoomPlayer = (v: unknown, event: boolean): v is { difficulty: number; boost?: number } =>
   playerShape(v) && (!Object.hasOwn(v as JsonObject, "boost") || event);
 const reward = shape({ boost: liveBoost, points: number, badges: number, cp: number, pointsBonus: number, badgeBonus: number });
 const publicTeam = (event: boolean) => shape({

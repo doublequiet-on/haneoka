@@ -90,13 +90,21 @@ export class GekisoRoom extends DurableObject<Env> {
       expires INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
       run TEXT, work INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, result TEXT)`);
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS seats (id INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, version INTEGER NOT NULL DEFAULT 0, player TEXT, needs_confirmation INTEGER NOT NULL DEFAULT 0)",
+      "CREATE TABLE IF NOT EXISTS seats (id INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, version INTEGER NOT NULL DEFAULT 0, player TEXT, needs_confirmation INTEGER NOT NULL DEFAULT 0, uses_room_boost INTEGER NOT NULL DEFAULT 0)",
     );
     this.sql.exec("CREATE TABLE IF NOT EXISTS departed (digest TEXT PRIMARY KEY, left_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS round_config (id INTEGER PRIMARY KEY CHECK(id=1), number INTEGER NOT NULL, difficulties TEXT NOT NULL)");
     if (!this.sql.exec("SELECT 1 FROM pragma_table_info('seats') WHERE name='needs_confirmation'").toArray().length) {
       this.sql.exec("ALTER TABLE seats ADD COLUMN needs_confirmation INTEGER NOT NULL DEFAULT 0");
       this.sql.exec("DROP INDEX IF EXISTS seats_status");
+    }
+    if (!this.sql.exec("SELECT 1 FROM pragma_table_info('seats') WHERE name='uses_room_boost'").toArray().length) {
+      this.sql.exec("ALTER TABLE seats ADD COLUMN uses_room_boost INTEGER NOT NULL DEFAULT 0");
+      // Older clients sent the resolved boost even when the player followed the room default.
+      this.sql.exec(`UPDATE seats SET uses_room_boost=1 WHERE player IS NOT NULL AND
+        (SELECT json_type(settings, '$.event') FROM room) IS NOT NULL AND
+        (json_type(player, '$.boost') IS NULL OR json_extract(player, '$.boost') =
+         (SELECT json_extract(settings, '$.event.boost') FROM room))`);
     }
     // Poll the submitted difficulty without reading or parsing up to five full inventories each time.
     this.sql.exec("CREATE INDEX IF NOT EXISTS seats_status ON seats(id, version, json_extract(player, '$.difficulty'), needs_confirmation)");
@@ -244,7 +252,7 @@ export class GekisoRoom extends DurableObject<Env> {
       this.sql.exec(
         `UPDATE seats SET needs_confirmation=1, version=version+1
          WHERE ? OR (json_extract(player, '$.difficulty') NOT IN (SELECT value FROM json_each(?)))
-           OR (? AND json_type(player, '$.boost') IS NULL)
+           OR (? AND uses_room_boost=1)
            OR (? AND json_extract(player, '$.constraints.skillRoleMissions') != ?)`,
         Number(eventChanged), JSON.stringify(availableDifficulties), Number(boostChanged), Number(songChanged),
         JSON.stringify(availableSkillRoleMissions),
@@ -257,15 +265,19 @@ export class GekisoRoom extends DurableObject<Env> {
     }
     if (action === "seat") {
       if (!only(body, "round", "version", "player") && !only(body, "version", "player")) return invalid();
-      if ((body.round ?? 1) !== room.round) return staleRun();
+      if ((Object.hasOwn(body, "round") ? body.round : 1) !== room.round) return staleRun();
       if (!Number.isSafeInteger(body.version) || !validRoomPlayer(body.player, event) ||
           (room.difficulties !== null && !(JSON.parse(room.difficulties) as number[]).includes(body.player.difficulty)))
         return invalid();
       const value = JSON.stringify(body.player);
-      const same = this.sql.exec("SELECT 1 FROM seats WHERE id=? AND player=? AND needs_confirmation=0", seat.id, value).toArray().length > 0;
+      const usesRoomBoost = Number(event && (body.player.boost === undefined ||
+        (body.round === undefined && body.player.boost === settings.event?.boost)));
+      const same = this.sql.exec("SELECT 1 FROM seats WHERE id=? AND player=? AND uses_room_boost=? AND needs_confirmation=0",
+        seat.id, value, usesRoomBoost).toArray().length > 0;
       if (!same) {
         if (body.version !== seat.version) return fail(409, "stale_seat", "Seat submission changed");
-        this.sql.exec("UPDATE seats SET version=version+1, player=?, needs_confirmation=0 WHERE id=?", value, seat.id);
+        this.sql.exec("UPDATE seats SET version=version+1, player=?, uses_room_boost=?, needs_confirmation=0 WHERE id=?",
+          value, usesRoomBoost, seat.id);
         this.invalidate();
       }
     }
