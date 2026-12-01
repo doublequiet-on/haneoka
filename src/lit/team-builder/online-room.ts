@@ -1,9 +1,10 @@
 // L3 — GEB
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
-// Output: Invitation, local draft and submitted seat status, host search, per-seat scores and event rewards.
+// Output: Invitation, same-room rounds and target seat, submitted seat status, host search, per-seat scores and event rewards.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
 // Effects/Dependencies: Explicit submission shares calculation input; saving a recommendation adds a copy to the submitting account's Box.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
+import { keyed } from "lit/directives/keyed.js";
 import { saveFormation, saveFormationCopyButton, teamFormation } from "./results";
 import { LazyImages } from "../ui/lazy-images";
 import { modal } from "../ui/modal";
@@ -29,6 +30,8 @@ import { toolLayout } from "./tool-layout";
 import { separator } from "../../lib/natural-text";
 type SeatStatus = "waiting" | "checking" | "pending" | "ready";
 type SeatDraft = { difficulty: number | null; just: number; great: number; missEvery: number; team: string; boost?: number };
+type RoomGoal = Pick<RoomSettings, "objective" | "targetSeatId">;
+type NextRoundDraft = { song: SongRef; goal: RoomGoal; goalRevision: number; expanded: boolean };
 const freshDraft = (h: TeamBuilder): SeatDraft => {
   const live = h.buildDrafts.live;
   return {
@@ -61,13 +64,23 @@ class OnlineRoom extends LitElement {
   declare compactConditions: boolean;
   declare locale: TeamBuilder["locale"];
   private readonly room = new RoomConnection(() => {
-    const run = this.room.view?.run;
+    const view = this.room.view;
+    const run = view?.run;
+    if (view && view.round !== this.round) {
+      this.round = view.round;
+      this.nextRoundDraft = undefined;
+      this.seatEditor = undefined;
+      this.cardDetails.clear();
+      this.otherTeamsOpen = false;
+    }
     if (this.search && (run?.id !== this.search.id || run.revision !== this.search.revision || run.complete))
       this.search.controller.abort();
     this.requestUpdate();
   });
+  private round?: number;
+  private nextRoundDraft?: NextRoundDraft;
   private draft!: SeatDraft;
-  private submitted?: { version: number; input: string; difficulty: number };
+  private submitted?: { version: number; input: string; difficulty: number; boost?: number };
   private seatEditor?: "closed" | "before-results" | "after-results";
   private loadingSubmission = false;
   private songId = 0;
@@ -116,6 +129,8 @@ class OnlineRoom extends LitElement {
       this.search?.controller.abort();
       this.search = undefined;
       this.busy = false;
+      this.round = undefined;
+      this.nextRoundDraft = undefined;
       this.copied = false;
       this.showInvite = false;
       this.playOpen = false;
@@ -216,6 +231,7 @@ class OnlineRoom extends LitElement {
       reconnecting: ["retrying", "Reconnecting…"],
       stale_run: ["changed", "Room inputs changed. Check the current room and continue."],
       stale_seat: ["changed", "Room inputs changed. Check the current room and continue."],
+      host_required: ["hostRequired", "Only the host can change room settings."],
       seats_not_ready: ["needPlayers", "At least two players must join and everyone must submit their cards."],
     };
     const pair = known[code];
@@ -236,13 +252,16 @@ class OnlineRoom extends LitElement {
     return this.songs.charts;
   }
 
-  private lobbyCharts() {
-    const all = this.roomCharts();
-    if (!this.eventDraft) return all;
-    const charts = all.filter(chart => {
+  private eventCharts() {
+    return this.roomCharts().filter(chart => {
       const missions = songMissions(this.builder.catalog!.song(chart.songId));
       return missions.length === 3 && missions.every(Boolean);
     });
+  }
+
+  private lobbyCharts() {
+    if (!this.eventDraft) return this.roomCharts();
+    const charts = this.eventCharts();
     const selected = this.eventDraft.songs;
     const bySong = new Map(charts.map(chart => [chart.songId, chart]));
     const choices = new Map<number, SongRef>();
@@ -261,12 +280,13 @@ class OnlineRoom extends LitElement {
     return charts.find((chart) => chart.songId === previous) ?? charts[0];
   }
 
-  private objectiveLabel(objective: RoomSettings["objective"]) {
+  private objectiveLabel(objective: RoomSettings["objective"], targetSeatId?: number) {
     switch (objective) {
       case "eventPoints": return this.t("targetPoints", "Total event PT");
       case "eventBadges": return this.t("targetBadges", "Total event badges");
       case "ssRate": return this.t("targetSS", "Secure SS");
       case "meanScore": return this.t("mean", "Mean room score");
+      case "seatMeanScore": return this.t("targetSeat", "Prioritize seat {id}", { id: targetSeatId! });
     }
   }
   private eventName(id: number) {
@@ -279,9 +299,15 @@ class OnlineRoom extends LitElement {
       .filter((row) => isReleasedContent(row))
       .map((row) => Number(row.difficulty));
   }
-  private seatDifficulty(song: RoomSettings["song"]) {
-    const selected = this.draft.difficulty;
-    return selected !== null && this.difficulties(song.songId).includes(selected) ? selected : song.difficulty;
+  private skillRoleMissions(songId: number) {
+    const missions = songMissions(this.builder.catalog!.song(songId));
+    return ["Combo", "Luck", "JustCount"].flatMap((type, index) => missions.includes(type) ? [index + 1] : []);
+  }
+  private seatDifficulty(view: RoomView) {
+    const { song } = view.settings;
+    const seat = this.ownSeat(view);
+    const selected = this.draft.difficulty ?? (seat.ready ? seat.difficulty : null);
+    return selected != null && this.difficulties(song.songId).includes(selected) ? selected : song.difficulty;
   }
   private async create() {
     const data = this.builder.publicData!;
@@ -317,7 +343,7 @@ class OnlineRoom extends LitElement {
     const h = this.builder;
     const { song, event } = view.settings;
     const draft = this.draft;
-    const difficulty = this.seatDifficulty(song);
+    const difficulty = this.seatDifficulty(view);
     const count = this.eligibleCharacters();
     if (count < 5) throw new Error(h.t("eligibleCharacters", "{count}/5 eligible characters", { count }));
     assertRoomRelease(h.publicData!, view.settings);
@@ -337,11 +363,13 @@ class OnlineRoom extends LitElement {
           leader: "m" + (saved.leader ?? saved.members[0]),
         }
       : undefined;
+    const constraints = h.constraintsFor(goal, options, this.box);
+    if (constraints.skillRoleMissions) constraints.skillRoleMissions = this.skillRoleMissions(song.songId);
     return exportRoomPlayer(this.box, {
       difficulty,
-      ...(event ? { boost: draft.boost ?? event.boost } : {}),
+      ...(event && draft.boost !== undefined ? { boost: draft.boost } : {}),
       accuracy: { just: draft.just / 100, great: draft.great / 100, missEvery: draft.missEvery },
-      constraints: h.constraintsFor(goal, options, this.box),
+      constraints,
       unknownPolicy: options.unknownPolicy,
       ...(lockedTeam ? { lockedTeam } : {}),
     });
@@ -351,18 +379,23 @@ class OnlineRoom extends LitElement {
     return view.seats.find((row) => row.id === view.seatId)!;
   }
 
+  private rememberSubmission(version: number, player: RoomPlayer) {
+    const { boost, ...input } = player;
+    this.submitted = { version, input: JSON.stringify(input), difficulty: player.difficulty, boost };
+  }
+
   private refreshSubmission() {
     const view = this.room.view;
     if (!view || this.loadingSubmission || this.room.failure) return;
-    const { version } = this.ownSeat(view);
-    if (!version || this.submitted?.version === version) return;
+    const { ready, version } = this.ownSeat(view);
+    if (!ready || this.submitted?.version === version) return;
     const signal = this.room.signal;
     this.loadingSubmission = true;
     void this.room.submission(signal).then((submission) => {
       const current = this.room.view;
       if (!signal.aborted && current && submission.player &&
           this.ownSeat(current).version === submission.version) {
-        this.submitted = { version: submission.version, input: JSON.stringify(submission.player), difficulty: submission.player.difficulty };
+        this.rememberSubmission(submission.version, submission.player);
         this.requestUpdate();
       }
     }).catch(() => {
@@ -377,7 +410,10 @@ class OnlineRoom extends LitElement {
     if (!seat.ready) return "waiting";
     if (this.submitted?.version !== seat.version) return "checking";
     try {
-      return JSON.stringify(this.seatPlayer(view)) === this.submitted.input ? "ready" : "pending";
+      const { boost, ...input } = this.seatPlayer(view);
+      const matchesBoost = boost === this.submitted.boost
+        || (boost === undefined && this.submitted.boost === view.settings.event?.boost);
+      return matchesBoost && JSON.stringify(input) === this.submitted.input ? "ready" : "pending";
     } catch {
       return "pending";
     }
@@ -397,13 +433,20 @@ class OnlineRoom extends LitElement {
       const draft = this.draft;
       const owner = this.builder.checkpointOwner;
       const player = this.seatPlayer(view);
-      const response = await this.room.mutate("/seat", "PUT", { version: this.ownSeat(view).version, player }, signal);
+      const response = await this.room.mutate("/seat", "PUT", {
+        round: view.round, version: this.ownSeat(view).version, player,
+      }, signal);
       if (!signal.aborted) {
         const key = draftKey(response.roomId);
-        if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(draft));
+        if (this.draft === draft && draft.difficulty !== null && draft.difficulty !== player.difficulty) {
+          this.draft = { ...draft, difficulty: player.difficulty };
+          localStorage.setItem(key, JSON.stringify(this.draft));
+        } else if (localStorage.getItem(key) === null) {
+          localStorage.setItem(key, JSON.stringify(draft));
+        }
         const { version } = this.ownSeat(response);
         localStorage.setItem(submittedBoxKey(response.roomId), version + ":" + owner);
-        this.submitted = { version, input: JSON.stringify(player), difficulty: player.difficulty };
+        this.rememberSubmission(version, player);
         this.seatEditor = undefined;
         this.requestUpdate();
       }
@@ -424,10 +467,10 @@ class OnlineRoom extends LitElement {
       const stop = () => controller.abort();
       scope.addEventListener("abort", stop, { once: true });
       try {
-        const { players, runId, revision: inputRevision } = await this.room.inputs(signal);
+        const { players, runId, revision: inputRevision, targetPlayerIndex } = await this.room.inputs(signal);
         if (runId !== id || inputRevision !== revision) throw new RoomRequestError("stale_run", "Changed room");
         const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
-        for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work, signal)) {
+        for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work, signal, targetPlayerIndex)) {
           if (signal.aborted) break;
           await this.room.mutate("/progress", "PUT", { revision, runId: id, ...step }, signal);
         }
@@ -522,6 +565,90 @@ class OnlineRoom extends LitElement {
       void action();
     };
   }
+  private songField(charts: SongRef[], song: SongRef | undefined, event: boolean, change: (song?: SongRef) => void, id = "tb-room-song-picker") {
+    return html`<div class="tb-free-inputs tb-room-roster">
+      ${songList(this.builder, song ? [song] : [], ([selected]) => change(selected), true,
+        event ? charts.map(chart => chart.songId) : undefined, id, charts, {
+          context: "gekiso-room-song",
+          compact: true,
+          compactShowDifficulty: false,
+          songRules: null,
+        })}
+    </div>`;
+  }
+
+  private goalField(view: RoomView, goal: RoomGoal | undefined, select: (goal: RoomGoal) => void) {
+    const goals: RoomGoal[] = view.settings.event
+      ? [{ objective: "eventPoints" }, { objective: "eventBadges" }]
+      : [
+          { objective: "meanScore" },
+          { objective: "ssRate" },
+          ...view.seats.map(({ id }) => ({ objective: "seatMeanScore" as const, targetSeatId: id })),
+        ];
+    const key = (goal: RoomGoal) => goal.targetSeatId === undefined ? goal.objective : `seat-${goal.targetSeatId}`;
+    return keyed(goal !== undefined, choiceField({
+      type: "select",
+      label: this.t("objective", "Optimize for"),
+      value: goal ? key(goal) : "",
+      options: goals.map(goal => ({
+        value: key(goal),
+        label: this.objectiveLabel(goal.objective, goal.targetSeatId),
+        disabled: this.busy || !!this.room.failure,
+      })),
+      onSelect: value => {
+        const selected = goals.find(goal => key(goal) === value);
+        if (selected) select(selected);
+      },
+    }));
+  }
+
+  private async changeRoomSettings(view: RoomView, goal: RoomGoal, nextSong?: SongRef) {
+    await this.action(async (signal) => {
+      const song = nextSong ?? view.settings.song;
+      const settings: RoomSettings = {
+        ...view.settings, song, objective: goal.objective, targetSeatId: goal.targetSeatId,
+      };
+      await this.room.mutate(nextSong ? "/next-round" : "/settings", "POST", {
+        revision: view.revision, settings, availableDifficulties: this.difficulties(song.songId),
+        availableSkillRoleMissions: this.skillRoleMissions(song.songId),
+      }, signal);
+    });
+  }
+
+  private nextRoundForm(view: RoomView) {
+    const { song, objective, targetSeatId, event } = view.settings;
+    const draft = this.nextRoundDraft ?? {
+      song, goal: { objective, targetSeatId }, goalRevision: view.revision, expanded: false,
+    };
+    const charts = (event ? this.eventCharts() : this.roomCharts())
+      .map(chart => chart.songId === song.songId ? song : chart);
+    const goal = draft.goal.targetSeatId === undefined || draft.goalRevision === view.revision ? draft.goal : undefined;
+    const edit = (patch: Partial<NextRoundDraft>) => {
+      this.nextRoundDraft = { ...(this.nextRoundDraft ?? draft), ...patch };
+      this.requestUpdate();
+    };
+    const disabling = this.busy || !!this.room.failure || !goal;
+    return accordion({
+      id: "tb-room-next-round",
+      label: this.t("nextRoundSettings", "Next-round settings"),
+      expanded: draft.expanded,
+      onExpandedChange: expanded => edit({ expanded }),
+      content: html`<form class="stack" @submit=${this.form(() => {
+        if (goal) return this.changeRoomSettings(view, goal, draft.song);
+      })}>
+        ${this.songField(charts, draft.song, !!event,
+          selected => {
+            if (selected && this.room.id === view.roomId && this.room.view?.round === view.round)
+              edit({ song: selected });
+          }, "tb-room-next-song-picker")}
+        ${this.goalField(view, goal, goal => edit({ goal, goalRevision: view.revision }))}
+        <button class="button button--filled button--full tb-run__button"
+          data-room-action="next-round" type="submit" ?disabled=${disabling}
+        >${this.t("openNextRound", "Open next round")}</button>
+      </form>`,
+    });
+  }
+
   private lobby() {
     if (this.room.id)
       return html`
@@ -557,17 +684,10 @@ class OnlineRoom extends LitElement {
           <strong>${this.eventName(farming.event.eventId)}</strong>
           <span>${this.objectiveLabel(farming.objective)}</span>
         </div>` : nothing}
-        <div class="tb-free-inputs tb-room-roster">
-          ${songList(this.builder, song ? [song] : [], ([selected]) => {
-            this.songId = selected?.songId ?? 0;
-            this.requestUpdate();
-          }, true, farming ? charts.map(chart => chart.songId) : undefined, "tb-room-song-picker", charts, {
-            context: "gekiso-room-song",
-            compact: true,
-            compactShowDifficulty: false,
-            songRules: null,
-          })}
-        </div>
+        ${this.songField(charts, song, !!farming, selected => {
+          this.songId = selected?.songId ?? 0;
+          this.requestUpdate();
+        })}
         ${farming && charts.length === 0 ? html`<span role="status">${this.t("noEventSongs", "No GEKISO songs in this selection")}</span>` : nothing}
         ${farming ? nothing : choiceField<"meanScore" | "ssRate">({
           type: "buttons",
@@ -618,7 +738,7 @@ class OnlineRoom extends LitElement {
     const h = this.builder;
     const seat = this.ownSeat(view);
     const diffs = this.difficulties(song.songId);
-    const difficulty = this.seatDifficulty(song);
+    const difficulty = this.seatDifficulty(view);
     const members = [...this.box.members.values()].filter((card) => card.use).length;
     const snaps = [...this.box.snaps.values()].filter((card) => card.use).length;
     const count = this.eligibleCharacters();
@@ -785,6 +905,9 @@ class OnlineRoom extends LitElement {
     const ownIndex = view.seats.findIndex((seat) => seat.id === view.seatId);
     const myTeam = result?.teams?.[ownIndex];
     const meanScore = result?.meanTotal ?? null;
+    const targetSeat = view.settings.targetSeatId;
+    const targetTeam = targetSeat === undefined ? undefined
+      : result?.teams?.[view.seats.findIndex(({ id }) => id === targetSeat)];
     const rewards = result?.teams?.flatMap(team => team.reward ? [team.reward] : []);
     const roomReward = rewards?.length ? rewards.reduce((sum, reward) => ({
       points: sum.points + reward.points,
@@ -811,7 +934,7 @@ class OnlineRoom extends LitElement {
     };
     const ss = view.settings.objective === "ssRate";
     return html`
-      <section class="surface stack" data-room-result ?data-room-metrics=${!!myTeam}>
+      <section class="surface stack" data-room-result ?data-room-metrics=${!!myTeam} data-room-target-seat=${targetSeat ?? nothing}>
         <div class="stack stack--tight" ?data-room-rewards=${!!roomReward}>
           <div class="row row--between row--wrap">
             ${sectionHeading({ icon: "emoji_events", label: roomReward ? this.t("eventRewards", "Expected rewards per live") : this.t("results", "Room results") })}
@@ -824,14 +947,16 @@ class OnlineRoom extends LitElement {
             ${rewardRow(roomReward)}
           </div>` : myTeam && result && meanScore !== null ? html`
             <div class="tb-metric">
-              <span class="tb-metric__label">${ss ? this.t("ssHits", "SS hits") : this.t("mean", "Mean room score")}</span>
-              <strong class="tb-metric__value tabular" data-room-metric=${ss ? "ss-hits" : "mean"}>${ss
+              <span class="tb-metric__label">${ss ? this.t("ssHits", "SS hits")
+                : targetSeat !== undefined ? this.t("targetSeatScore", "Seat {id} mean score", { id: targetSeat })
+                : this.t("mean", "Mean room score")}</span>
+              <strong class="tb-metric__value tabular" data-room-metric=${ss ? "ss-hits" : targetTeam ? "target-seat-mean" : "mean"}>${ss
                 ? result.ssHits === null ? this.t("noThreshold", "Unavailable") : `${format(result.ssHits)} / ${format(result.sampleCount)}`
-                : format(meanScore)}</strong>
+                : format(targetTeam?.meanScore ?? meanScore)}</strong>
             </div>` : html`<p>${run.complete ? this.t("none", "No legal room formation was found.") : phase}</p>`}
         </div>
         ${myTeam ? this.resultTeam(myTeam, view.seatId, format(myTeam.meanScore), () => this.saveRecommendation(view, myTeam)) : nothing}
-        ${myTeam && result && meanScore !== null && (ss || view.settings.event) ? html`
+        ${myTeam && result && meanScore !== null && (ss || view.settings.event || targetTeam) ? html`
           <dl class="spec-list spec-list--numeric">
             ${ss ? html`
               <dt>${this.t("threshold", "Room SS threshold")}</dt>
@@ -887,7 +1012,7 @@ class OnlineRoom extends LitElement {
         </span>
         <span class="list-item__body">
           <strong class="list-item__headline" lang=${catalog.songTitleLanguage(songId)}>${catalog.songTitle(songId)}</strong>
-          <span class="list-item__supporting">${this.objectiveLabel(settings.objective)}</span>
+          <span class="list-item__supporting">${this.objectiveLabel(settings.objective, settings.targetSeatId)}</span>
           ${settings.event ? html`<span class="list-item__supporting" data-room-event>${this.eventName(settings.event.eventId)}</span>` : nothing}
         </span>
       </div>
@@ -948,7 +1073,11 @@ class OnlineRoom extends LitElement {
             </li>
           `)}
         </ul>
+        ${view.host && !view.run ? html`<div id="tb-room-goal">
+          ${this.goalField(view, view.settings, goal => this.changeRoomSettings(view, goal))}
+        </div>` : nothing}
         ${this.searchAction(view, ready)}
+        ${view.host && view.run ? this.nextRoundForm(view) : nothing}
         ${view.run || (ready && view.host) ? nothing : html`<span class="muted" role="status">${this.readyStatus(view, ready)}</span>`}
         <div class="cluster">
           ${this.button("leave", view.host ? this.t("close", "Close room") : this.t("leave", "Leave room"), () => {

@@ -4,6 +4,7 @@
 // Pos: [Map](../L2-2.md); shared form rendering for the team workspace.
 // Effects/Dependencies: Saves only through the supplied selection callback; no observers or local component state.
 import { html, nothing } from "lit";
+import { live } from "lit/directives/live.js";
 import { segmented, type SegmentedOptions } from "../ui/controls";
 
 export type ChoiceFieldType = "buttons" | "select";
@@ -21,7 +22,7 @@ export function choiceField<T extends string>(options: SegmentedOptions<T> & { t
     <md-outlined-select
       label=${options.hideLabel ? nothing : options.label}
       aria-label=${options.hideLabel ? options.label : nothing}
-      .value=${options.value}
+      .value=${live(options.value)}
       ?disabled=${options.options.every(option => option.disabled)}
       @change=${(event: Event) => options.onSelect((event.target as HTMLInputElement).value as T)}
     >
