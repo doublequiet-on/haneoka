@@ -20,6 +20,7 @@ import { navigationDocumentUrl } from "../../lib/document-url";
 import { songMissions } from "../../lib/catalog-filters";
 import { isReleasedContent } from "../../lib/content-release";
 import { snackbar } from "../../lib/snackbar";
+import { RequestScope } from "../../lib/request-scope";
 import { availableOnServer } from "../../lib/team-builder/song-comparison";
 import type { BoxView } from "../../lib/team-builder/sync/box-view";
 import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomPlayer, type RoomResult, type RoomSettings } from "../../lib/team-builder/cooperative-room";
@@ -96,7 +97,7 @@ class OnlineRoom extends LitElement {
   private otherTeamsOpen = false;
   private confirmLeave = false;
   private workspace?: HTMLElement;
-  private search?: { id: string; revision: number; controller: AbortController };
+  private search?: { id: string; revision: number; controller: AbortController; pause: () => void };
   private songs?: { owner: TeamBuilder["publicData"]; catalog: TeamBuilder["catalog"]; charts: SongRef[] };
 
   createRenderRoot() {
@@ -462,23 +463,31 @@ class OnlineRoom extends LitElement {
       const { id, revision, work } = active.run,
         controller = new AbortController(),
         { signal } = controller;
-      this.search = { id, revision, controller };
+      const calculation = new RequestScope();
+      const workerSignal = calculation.begin(signal);
+      const pause = () => calculation.cancel();
+      this.search = { id, revision, controller, pause };
       this.requestUpdate();
       const stop = () => controller.abort();
       scope.addEventListener("abort", stop, { once: true });
+      const progress = this.room.progressWriter(active.run, signal, pause);
       try {
-        const { players, runId, revision: inputRevision, targetPlayerIndex } = await this.room.inputs(signal);
-        if (runId !== id || inputRevision !== revision) throw new RoomRequestError("stale_run", "Changed room");
-        const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
-        for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work, signal, targetPlayerIndex)) {
-          if (signal.aborted) break;
-          await this.room.mutate("/progress", "PUT", { revision, runId: id, ...step }, signal);
+        try {
+          const { players, runId, revision: inputRevision, targetPlayerIndex } = await this.room.inputs(workerSignal);
+          if (runId !== id || inputRevision !== revision) throw new RoomRequestError("stale_run", "Changed room");
+          const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
+          for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work, workerSignal, targetPlayerIndex)) {
+            if (workerSignal.aborted) break;
+            progress.offer(step);
+          }
+        } catch (e) {
+          if (!workerSignal.aborted) throw e;
         }
-      } catch (e) {
-        if (!signal.aborted) throw e;
+        await progress.flush();
       } finally {
         scope.removeEventListener("abort", stop);
         controller.abort();
+        calculation.cancel();
         if (this.search?.controller === controller) this.search = undefined;
         if (!scope.aborted) void this.room.sync();
       }
@@ -1098,7 +1107,7 @@ class OnlineRoom extends LitElement {
         data-room-action=${searching ? "pause" : view.run ? "continue" : "start"}
         ?disabled=${!searching && (this.busy || !ready || !!this.room.failure)}
         @click=${() => {
-          if (searching) this.search?.controller.abort();
+          if (searching) this.search?.pause();
           else void this.run(view);
         }}
       >
