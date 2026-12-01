@@ -1,6 +1,6 @@
 // L3 — GEB
-// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动目标、评级门槛和逐席消耗、已保存的累计工作量。
-// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索与独立复验命中数、可继续的整房进度。
+// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动条件、首选阵容的排除项和已保存的累计工作量。
+// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索及独立复验的命中数与奖励、可继续的整房进度。
 // Pos: [Map](L2-2.md)，激奏联机房与 Rust 联合搜索的浏览器接口。
 // Effects/Dependencies: 读取固定版本资料和谱面，独占一个引擎 Worker，取消时释放。
 import { throwIfAborted } from "../request-scope";
@@ -38,6 +38,7 @@ export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "event" 
   sampling?: NonNullable<RoomSettings["sampling"]> & { stream?: "validation" };
   players: RoomPlayer[];
   targetPlayerIndex?: number;
+  excludeFormation?: TeamSpec[];
 };
 type Phase = "inventory" | "bounds" | "search" | "complete";
 const VERIFICATION_SAMPLE_COUNT = 64;
@@ -53,18 +54,23 @@ export interface RoomSearchSlice {
   teams: { team: TeamSpec; power: number; score: number; reward?: Omit<RoomReward, "boost"> }[] | null;
   statistics: { meanTotal: number; meanScores: number[]; ssHits: number | null; ssRate: number | null } | null;
   sampleProgress: { sampleCount: number };
-  gradeResult?: { hits: number | null; sampleCount: number };
+  gradeResult?: { hits: number | null; sampleCount: number; rateWilson95?: [number, number] };
 }
 export type RoomGradeSample = { hits: number; total: number };
+export type RoomGradeVerification = RoomGradeSample & { rewards?: RoomReward[]; rateWilson95?: [number, number] };
+export type RoomResultTeam = {
+  leader: number; members: number[]; snaps: (number | null)[];
+  power: number; score: number; meanScore: number; reward?: RoomReward;
+};
 
 export interface RoomResult {
   phase: Phase | "verification";
-  gradeEvidence?: { search: RoomGradeSample | null; verification: RoomGradeSample | null };
+  gradeEvidence?: { search: RoomGradeSample | null; verification: RoomGradeVerification | null };
   evaluated: number | string;
   upperBound: number | null;
   sampleCount: number;
   ssThreshold: number | null;
-  teams: { leader: number; members: number[]; snaps: (number | null)[]; power: number; score: number; meanScore: number; reward?: RoomReward }[] | null;
+  teams: RoomResultTeam[] | null;
   meanTotal: number | null;
   ssHits: number | null;
   ssRate: number | null;
@@ -164,9 +170,27 @@ function gradeSample(result: NonNullable<RoomSearchSlice["gradeResult"]>): RoomG
   return result.hits === null ? null : { hits: result.hits, total: result.sampleCount };
 }
 
+function exclusionFor(players: RoomPlayer[], teams: RoomResultTeam[]): TeamSpec[] {
+  function keys(cards: readonly { cardId: number; key: string }[]) {
+    const byId = new Map(cards.map(card => [card.cardId, card.key]));
+    if (byId.size !== cards.length) throw new Error("room-ambiguous-card-identity");
+    return (id: number) => {
+      const key = byId.get(id);
+      if (key === undefined) throw new Error("room-result-card-missing");
+      return key;
+    };
+  }
+  return teams.map(({ leader, members, snaps }, index) => {
+    const memberKey = keys(players[index]!.members);
+    const snapKey = keys(players[index]!.snaps);
+    return { leader: memberKey(leader), members: members.map(memberKey),
+      snaps: snaps.map(id => id === null ? null : snapKey(id)) };
+  });
+}
+
 /** A new browser session reconstructs the native cursor from the same seat order and seed up to the saved unit count. */
 export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettings, players: RoomPlayer[], resumeWork: number,
-  signal: AbortSignal, targetPlayerIndex?: number): AsyncGenerator<RoomCheckpoint> {
+  signal: AbortSignal, targetPlayerIndex?: number, excludedTeams?: RoomResultTeam[]): AsyncGenerator<RoomCheckpoint> {
   throwIfAborted(signal);
   if (!Number.isSafeInteger(resumeWork) || resumeWork < 0) throw new Error("invalid-room-checkpoint");
   const pinned = await roomData(data, settings, signal);
@@ -181,7 +205,8 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
     const request: RoomSearchInput = { song, objective, sampling, event, gradeRequirement, targetPlayerIndex, players };
     let work = 0;
     let selected: RoomResult | undefined;
-    let slice = await engine.roomSearchStart(request, 0, 0);
+    const search = excludedTeams ? { ...request, excludeFormation: exclusionFor(players, excludedTeams) } : request;
+    let slice = await engine.roomSearchStart(search, 0, 0);
     while (true) {
       throwIfAborted(signal);
       if (slice.release !== settings.releaseId) throw new Error("room-release-mismatch");
@@ -190,8 +215,15 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
       const startVerification = !selected && slice.complete && !!gradeRequirement && !!slice.teams;
       let result: RoomResult;
       if (selected) {
-        const verification = slice.complete && slice.gradeResult ? gradeSample(slice.gradeResult) : null;
-        if (slice.complete && !verification) throw new Error("room-grade-verification-missing");
+        let verification: RoomGradeVerification | null = null;
+        if (slice.complete) {
+          const grade = slice.gradeResult && gradeSample(slice.gradeResult);
+          if (!grade || !slice.teams) throw new Error("room-grade-verification-missing");
+          const { rateWilson95 } = slice.gradeResult!;
+          verification = { ...grade, rateWilson95, rewards: slice.teams.map(({ reward }, index) => ({
+            ...reward!, boost: cards[index]!.boost!,
+          })) };
+        }
         result = {
           ...selected,
           phase: slice.complete ? "complete" : "verification",

@@ -143,15 +143,30 @@ const publicTeam = (event: boolean) => shape({
   ...(event ? { reward } : {}),
 });
 type GradeCount = { hits: number; total: number };
-const gradeCountShape = shape({ hits: integer(0, 4096), total: integer(1, 4096) });
-const gradeCount: Check = (v) => {
-  if (!gradeCountShape(v)) return false;
-  const { hits, total } = v as GradeCount;
-  return hits <= total;
+type SeatFormation = { leader: number; members: number[]; snaps: (number | null)[] };
+export type RoomResultPayload = {
+  teams: SeatFormation[] | null;
+  sampleCount: number;
+  gradeEvidence?: { search: GradeCount | null; verification: GradeCount | null };
 };
-const gradeEvidence = shape({ search: nullable(gradeCount), verification: nullable(gradeCount) });
 
-export function validRoomResult(v: unknown, seats: number, settings: RoomSettings, complete: boolean) {
+const gradeCount = (optional?: Fields): Check => {
+  const counts = shape({ hits: integer(0, 4096), total: integer(1, 4096) }, optional);
+  return (v) => {
+    if (!counts(v)) return false;
+    const { hits, total } = v as GradeCount;
+    return hits <= total;
+  };
+};
+const searchGrade = gradeCount();
+const interval = list(rate, 2);
+const wilson95: Check = (v) => interval(v) && (v as [number, number])[0] <= (v as [number, number])[1];
+const gradeEvidence = (seats: number) => shape({
+  search: nullable(searchGrade),
+  verification: nullable(gradeCount({ rewards: list(reward, seats), rateWilson95: wilson95 })),
+});
+
+export function validRoomResult(v: unknown, seats: number, settings: RoomSettings, complete: boolean): v is RoomResultPayload {
   const event = settings.event !== undefined;
   const requirement = settings.gradeRequirement;
   if (!shape({
@@ -164,13 +179,20 @@ export function validRoomResult(v: unknown, seats: number, settings: RoomSetting
     ssRate: nullable(rate),
     sampleCount: integer(0, 4096),
     ssThreshold: nullable(number),
-    ...(requirement ? { gradeEvidence } : {}),
+    ...(requirement ? { gradeEvidence: gradeEvidence(seats) } : {}),
   })(v)) return false;
   if (!requirement) return true;
-  const { teams, sampleCount, gradeEvidence: { search, verification } } = v as {
-    teams: unknown; sampleCount: number; gradeEvidence: { search: GradeCount | null; verification: GradeCount | null };
-  };
+  const { teams, sampleCount, gradeEvidence: evidence } = v as RoomResultPayload;
+  const { search, verification } = evidence!;
   if (teams === null) return search === null && verification === null;
   return search !== null && search.total === sampleCount &&
     search.hits * 100 >= search.total * requirement.minimumRatePercent && complete === (verification !== null);
+}
+
+export function sameRoomFormation(first: SeatFormation[], second: SeatFormation[]) {
+  return first.length === second.length && first.every((team, index) => {
+    const other = second[index]!;
+    return team.leader === other.leader
+      && team.members.every((member, slot) => member === other.members[slot] && team.snaps[slot] === other.snaps[slot]);
+  });
 }

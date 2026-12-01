@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
-// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence.
+// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence, and a single alternate after a failed verification.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
 // Effects/Dependencies: Explicit submission shares calculation input. Saving a recommendation uses the local submission account or a confirmed destination for an older room.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
@@ -27,12 +27,15 @@ import { RequestScope } from "../../lib/request-scope";
 import { gameToolAccounts, legacyGameToolAccounts } from "../../lib/game-tool-account-store";
 import { availableOnServer, type Formation } from "../../lib/team-builder/song-comparison";
 import { engineInputs, type BoxView } from "../../lib/team-builder/sync/box-view";
-import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomGradeRequirement, type RoomGradeSample, type RoomPlayer, type RoomResult, type RoomSettings } from "../../lib/team-builder/cooperative-room";
+import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomGradeRequirement, type RoomGradeSample, type RoomPlayer, type RoomResult, type RoomReward, type RoomSettings } from "../../lib/team-builder/cooperative-room";
 import type { TeamBuilder } from "../team-builder";
 import { RoomConnection, RoomRequestError, lastRoomId, roomIdValid, type RoomView } from "./room-connection";
 import { toolLayout } from "./tool-layout";
 
 import { separator } from "../../lib/natural-text";
+type RoomSearchKind = "primary" | "alternate";
+const belowGrade = (sample: RoomGradeSample, requirement: RoomGradeRequirement) =>
+  sample.hits * 100 < sample.total * requirement.minimumRatePercent;
 type SeatStatus = "waiting" | "checking" | "pending" | "ready";
 type SeatDraft = { difficulty: number | null; just: number; great: number; missEvery: number; team: string; boost?: number };
 type RoomGoal = Pick<RoomSettings, "objective" | "targetSeatId" | "gradeRequirement">;
@@ -89,10 +92,12 @@ class OnlineRoom extends LitElement {
       this.nextRoundDraft = undefined;
       this.seatEditor = undefined;
       this.cardDetails.clear();
-      this.otherTeamsOpen = false;
+      this.otherTeamsOpen.clear();
+      this.verificationRewardsOpen.clear();
       this.confirmSave = undefined;
     }
-    if (this.search && (run?.id !== this.search.id || run.revision !== this.search.revision || run.complete))
+    if (this.search && (run?.id !== this.search.id || run.revision !== this.search.revision ||
+      (this.search.kind === "alternate" ? run.alternate?.complete : run.complete)))
       this.search.controller.abort();
     this.requestUpdate();
   });
@@ -112,12 +117,13 @@ class OnlineRoom extends LitElement {
   private showInvite = false;
   private samplingOpen = false;
   private playOpen = false;
-  private cardDetails = new Set<number>();
-  private otherTeamsOpen = false;
+  private cardDetails = new Set<string>();
+  private otherTeamsOpen = new Set<RoomSearchKind>();
+  private verificationRewardsOpen = new Set<RoomSearchKind>();
   private confirmLeave = false;
   private confirmSave?: { save: RoomTeamSave; accountName: string };
   private workspace?: HTMLElement;
-  private search?: { id: string; revision: number; controller: AbortController; pause: () => void };
+  private search?: { kind: RoomSearchKind; id: string; revision: number; controller: AbortController; pause: () => void };
   private songs?: { owner: TeamBuilder["publicData"]; catalog: TeamBuilder["catalog"]; charts: SongRef[] };
 
   createRenderRoot() {
@@ -158,7 +164,8 @@ class OnlineRoom extends LitElement {
       this.playOpen = false;
       this.seatEditor = undefined;
       this.cardDetails.clear();
-      this.otherTeamsOpen = false;
+      this.otherTeamsOpen.clear();
+      this.verificationRewardsOpen.clear();
       this.confirmLeave = false;
       this.confirmSave = undefined;
       this.submitted = undefined;
@@ -254,6 +261,7 @@ class OnlineRoom extends LitElement {
       reconnecting: ["retrying", "Reconnecting…"],
       stale_run: ["changed", "Room inputs changed. Check the current room and continue."],
       stale_seat: ["changed", "Room inputs changed. Check the current room and continue."],
+      alternate_unavailable: ["alternateUnavailable", "An alternative is unavailable for this result"],
       reward_target_required: ["rewardTargetMissing", "Choose a reward recipient"],
       host_required: ["hostRequired", "Only the host can change room settings."],
       seats_not_ready: ["needPlayers", "At least two players must join and everyone must submit their cards."],
@@ -479,30 +487,46 @@ class OnlineRoom extends LitElement {
       }
     });
   }
-  private async run(view: RoomView) {
-    if (this.seatStatus(view) !== "ready" || view.settings.targetSeatId === null) return;
+  private canFindAlternate(view: RoomView) {
+    const requirement = view.settings.gradeRequirement;
+    const original = view.run?.complete ? view.run.result : null;
+    const verification = original?.gradeEvidence?.verification;
+    return !!(requirement && original?.teams && verification && belowGrade(verification, requirement));
+  }
+
+  private async run(view: RoomView, kind: RoomSearchKind = "primary") {
+    const alternate = kind === "alternate";
+    if (alternate ? !this.canFindAlternate(view) : this.seatStatus(view) !== "ready" || view.settings.targetSeatId === null) return;
     await this.action(async (scope) => {
-      const active = view.run
-        ? view
-        : await this.room.mutate("/start", "POST", { revision: view.revision, runId: crypto.randomUUID() }, scope);
-      if (scope.aborted || !active.run || active.run.complete) return;
-      const { id, revision, work } = active.run,
+      let active = view;
+      if (alternate && !view.run!.alternate) {
+        active = await this.room.mutate("/alternate-start", "POST", { revision: view.revision, runId: view.run!.id }, scope);
+      } else if (!view.run) {
+        active = await this.room.mutate("/start", "POST", { revision: view.revision, runId: crypto.randomUUID() }, scope);
+      }
+      const run = active.run;
+      const checkpoint = alternate ? run?.alternate : run;
+      if (scope.aborted || !run || !checkpoint || checkpoint.complete) return;
+      const { work } = checkpoint;
+      const { id, revision } = run,
         controller = new AbortController(),
         { signal } = controller;
       const calculation = new RequestScope();
       const workerSignal = calculation.begin(signal);
       const pause = () => calculation.cancel();
-      this.search = { id, revision, controller, pause };
+      this.search = { kind, id, revision, controller, pause };
       this.requestUpdate();
       const stop = () => controller.abort();
       scope.addEventListener("abort", stop, { once: true });
-      const progress = this.room.progressWriter(active.run, signal, pause);
+      const progress = this.room.progressWriter(run, signal, pause, alternate);
       try {
         try {
           const { players, runId, revision: inputRevision, targetPlayerIndex } = await this.room.inputs(workerSignal);
           if (runId !== id || inputRevision !== revision) throw new RoomRequestError("stale_run", "Changed room");
           const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
-          for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work, workerSignal, targetPlayerIndex)) {
+          const excluded = alternate ? run.result!.teams! : undefined;
+          for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work,
+            workerSignal, targetPlayerIndex, excluded)) {
             if (workerSignal.aborted) break;
             progress.offer(step);
           }
@@ -1009,10 +1033,13 @@ class OnlineRoom extends LitElement {
     `;
   }
 
-  private resultTeam(team: NonNullable<RoomResult["teams"]>[number], seatId: number, score: string, save?: () => void) {
+  private resultTeam(team: NonNullable<RoomResult["teams"]>[number], seatId: number, score: string,
+    alternate: boolean, save?: () => void) {
     const catalog = this.builder.catalog!;
+    const details = "tb-room-" + (alternate ? "alternate-" : "") + "team-" + seatId;
     return html`
-      <section class="stack stack--tight" data-room-team=${seatId}>
+      <section class="stack stack--tight" data-room-team=${alternate ? nothing : seatId}
+        data-room-alternate-team=${alternate ? seatId : nothing}>
         <div class="row row--between row--wrap">
           ${save
             ? html`<h2 class="detail-section-title detail-section-title--h2">${this.t("myTeam", "My team")}</h2>`
@@ -1031,12 +1058,12 @@ class OnlineRoom extends LitElement {
           ${save ? saveFormationCopyButton(this.builder, save) : nothing}
         </div>
         ${accordion({
-          id: "tb-room-team-" + seatId,
+          id: details,
           label: this.t("cardList", "Cards by slot"),
-          expanded: this.cardDetails.has(seatId),
+          expanded: this.cardDetails.has(details),
           onExpandedChange: (open) => {
-            if (open) this.cardDetails.add(seatId);
-            else this.cardDetails.delete(seatId);
+            if (open) this.cardDetails.add(details);
+            else this.cardDetails.delete(details);
             this.requestUpdate();
           },
           content: html`
@@ -1065,9 +1092,22 @@ class OnlineRoom extends LitElement {
     return this.t("gradeAtLeast", "Reach {rank} in at least {rate} of plays", { rank: roomRankName(minimumRank), rate });
   }
 
-  private result(view: RoomView, status: SeatStatus) {
-    const run = view.run;
+  private alternateAction(view: RoomView) {
+    if (!view.host || !this.canFindAlternate(view) || view.run?.alternate?.complete) return nothing;
+    const searching = this.search?.kind === "alternate";
+    const started = !!view.run?.alternate;
+    return this.button(searching ? "pause-alternate" : started ? "continue-alternate" : "find-alternate",
+      searching ? this.t("pause", "Pause search")
+        : started ? this.t("continue", "Continue search") : this.t("findAlternate", "Find an alternative"),
+      () => searching ? this.search?.pause() : this.run(view, "alternate"),
+      !searching && (this.busy || !!this.room.failure));
+  }
+
+  private result(view: RoomView, status: SeatStatus, kind: RoomSearchKind = "primary") {
+    const alternate = kind === "alternate";
+    const run = alternate ? view.run?.alternate : view.run;
     if (!run) return nothing;
+    const prefix = alternate ? "tb-room-alternate-" : "tb-room-";
     const result = run.result;
     const phase = !result || result.phase === "inventory"
       ? this.t("phaseInventory", "Preparing each player’s teams")
@@ -1078,15 +1118,19 @@ class OnlineRoom extends LitElement {
     const myTeam = result?.teams?.[ownIndex];
     const meanScore = result?.meanTotal ?? null;
     const targetSeat = view.settings.targetSeatId;
-    const targetTeam = targetSeat == null ? undefined
-      : result?.teams?.[view.seats.findIndex(({ id }) => id === targetSeat)];
-    const rewards = result?.teams?.flatMap(team => team.reward ? [team.reward] : []);
-    const roomReward = rewards?.length ? rewards.reduce((sum, reward) => ({
-      points: sum.points + reward.points,
-      badges: sum.badges + reward.badges,
-      cp: sum.cp + reward.cp,
-      boost: sum.boost + reward.boost,
-    }), { points: 0, badges: 0, cp: 0, boost: 0 }) : null;
+    const targetIndex = targetSeat == null ? -1 : view.seats.findIndex(({ id }) => id === targetSeat);
+    const targetTeam = result?.teams?.[targetIndex];
+    const rewards = result?.teams?.map(team => team.reward);
+    const total = (rows?: (RoomReward | undefined)[]) => {
+      const present = rows?.filter(reward => reward !== undefined);
+      return present?.length ? present.reduce((sum, reward) => ({
+        points: sum.points + reward.points,
+        badges: sum.badges + reward.badges,
+        cp: sum.cp + reward.cp,
+        boost: sum.boost + reward.boost,
+      }), { points: 0, badges: 0, cp: 0, boost: 0 }) : null;
+    };
+    const roomReward = total(rewards);
     const badgesFirst = view.settings.objective === "eventBadges";
     const rewardRow = ({ points, badges, cp, boost }: NonNullable<typeof roomReward>, seat?: number) => {
       const pt = html`${format(points)} PT`;
@@ -1105,37 +1149,52 @@ class OnlineRoom extends LitElement {
         </dd>
       </dl>`;
     };
+    const rewardRows = (rows: (RoomReward | undefined)[], roomTotal: NonNullable<typeof roomReward>) => {
+      const recipient = rows[targetIndex];
+      const own = rows[ownIndex];
+      return html`<div class="stack stack--tight">
+        ${targetSeat != null && recipient ? rewardRow(recipient, targetSeat) : nothing}
+        ${own && view.seatId !== targetSeat ? rewardRow(own, view.seatId) : nothing}
+        ${rewardRow(roomTotal)}
+      </div>`;
+    };
     const ss = view.settings.objective === "ssRate";
     const grade = view.settings.gradeRequirement;
     const searchGrade = result?.gradeEvidence?.search;
     const verification = result?.gradeEvidence?.verification;
+    const verificationTotal = total(verification?.rewards);
+    const verifiedTarget = verification?.rewards?.[targetIndex] ?? verificationTotal;
     const gradeStatus = grade && (
       verification
-        ? verification.hits * 100 < verification.total * grade.minimumRatePercent
+        ? belowGrade(verification, grade)
           ? this.t("gradeCheckFailed", "Independent check below target")
           : this.t("gradeCheckPassed", "Independent check passed")
         : result?.phase === "verification" ? this.t("gradeChecking", "Verifying selected teams")
-        : !searchGrade ? run.complete ? this.t("gradeNoneFound", "No qualifying teams in search samples")
-          : this.t("gradeNoneYet", "No qualifying teams yet")
+        : !searchGrade ? alternate
+          ? run.complete ? this.t("alternateNone", "No different qualifying team") : this.t("alternateNoneYet", "No different qualifying team yet")
+          : run.complete ? this.t("gradeNoneFound", "No qualifying teams in search samples") : this.t("gradeNoneYet", "No qualifying teams yet")
         : null
     );
     const statusLabel = gradeStatus || (run.complete ? this.t("complete", "Search complete")
-      : this.search ? this.t("calculating", "Calculating…") : this.t("partial", "Search incomplete"));
+      : this.search?.kind === kind ? this.t("calculating", "Calculating…") : this.t("partial", "Search incomplete"));
+    const heading = alternate ? this.t("alternateFormation", "Alternative")
+      : this.canFindAlternate(view) ? this.t("primaryFormation", "First choice")
+      : roomReward ? this.t("eventRewards", "Expected rewards per live") : this.t("results", "Room results");
     const gradeCount = (sample?: RoomGradeSample | null, total?: number) =>
       sample ? `${format(sample.hits)} / ${format(sample.total)}` : total ? `— / ${format(total)}` : "—";
     return html`
-      <section class="surface stack" data-room-result ?data-room-metrics=${!!myTeam} data-room-target-seat=${targetSeat ?? nothing}>
+      <section class="surface stack" ?data-room-result=${!alternate} ?data-room-alternate=${alternate}
+        ?data-room-metrics=${!!myTeam} data-room-target-seat=${targetSeat ?? nothing}>
         <div class="stack stack--tight" ?data-room-rewards=${!!roomReward}>
           <div class="row row--between row--wrap">
-            ${sectionHeading({ icon: "emoji_events", label: roomReward ? this.t("eventRewards", "Expected rewards per live") : this.t("results", "Room results") })}
+            ${sectionHeading({ icon: "emoji_events", label: heading })}
             <span class="muted" role="status" data-room-result-status>${statusLabel}</span>
             ${status === "pending" ? html`<span class="tb-room-pending" role="status">${this.t("previousSubmission", "Previous submission")}</span>` : nothing}
           </div>
-          ${roomReward ? html`<div class="stack stack--tight">
-            ${targetSeat != null && targetTeam?.reward ? rewardRow(targetTeam.reward, targetSeat) : nothing}
-            ${myTeam?.reward && view.seatId !== targetSeat ? rewardRow(myTeam.reward, view.seatId) : nothing}
-            ${rewardRow(roomReward)}
-          </div>` : myTeam && result && meanScore !== null ? html`
+          ${roomReward ? html`
+            ${verificationTotal ? html`<span class="tb-field__label">${this.t("searchRewards", "Search rewards")}</span>` : nothing}
+            ${rewardRows(rewards!, roomReward)}
+          ` : myTeam && result && meanScore !== null ? html`
             <div class="tb-metric">
               <span class="tb-metric__label">${ss ? this.t("ssHits", "SS hits")
                 : targetSeat != null ? this.t("targetSeatScore", "Seat {id} mean score", { id: targetSeat })
@@ -1152,7 +1211,21 @@ class OnlineRoom extends LitElement {
               <dd data-room-metric="grade-verification">${gradeCount(verification)}</dd>
             </dl>` : nothing}
         </div>
-        ${myTeam ? this.resultTeam(myTeam, view.seatId, format(myTeam.meanScore), () => this.saveRecommendation(view, myTeam)) : nothing}
+        ${verifiedTarget && verificationTotal ? accordion({
+          id: prefix + "verification-rewards",
+          label: this.t("verificationRewards", "Independent verification rewards"),
+          supportingText: badgesFirst ? this.t("badgesAmount", "{n} badges", { n: format(verifiedTarget.badges) }) : `${format(verifiedTarget.points)} PT`,
+          expanded: this.verificationRewardsOpen.has(kind),
+          onExpandedChange: open => {
+            if (open) this.verificationRewardsOpen.add(kind);
+            else this.verificationRewardsOpen.delete(kind);
+            this.requestUpdate();
+          },
+          content: rewardRows(verification!.rewards!, verificationTotal),
+        }) : nothing}
+        ${(alternate || !view.run?.alternate) ? this.alternateAction(view) : nothing}
+        ${myTeam ? this.resultTeam(myTeam, view.seatId, format(myTeam.meanScore), alternate,
+          () => this.saveRecommendation(view, myTeam)) : nothing}
         ${myTeam && result && meanScore !== null && (ss || view.settings.event || targetTeam) ? html`
           <dl class="spec-list spec-list--numeric">
             ${ss ? html`
@@ -1168,17 +1241,21 @@ class OnlineRoom extends LitElement {
         ${!run.complete && run.work > 0 ? html`
           <span class="muted">${this.t("workDone", "{count} work units saved", { count: format(run.work) })}</span>` : nothing}
         ${myTeam && result?.teams && result.teams.length > 1 ? accordion({
-          id: "tb-room-other-teams",
+          id: prefix + "other-teams",
           label: this.t("otherTeams", "Other seats"),
-          expanded: this.otherTeamsOpen,
-          onExpandedChange: (open) => { this.otherTeamsOpen = open; this.requestUpdate(); },
+          expanded: this.otherTeamsOpen.has(kind),
+          onExpandedChange: open => {
+            if (open) this.otherTeamsOpen.add(kind);
+            else this.otherTeamsOpen.delete(kind);
+            this.requestUpdate();
+          },
           content: html`<div class="stack">
             ${roomReward ? html`<div class="stack stack--tight">
               ${result.teams.map((team, index) => index === ownIndex || view.seats[index]!.id === targetSeat || !team.reward
                 ? nothing : rewardRow(team.reward, view.seats[index]!.id))}
             </div>` : nothing}
             ${result.teams.map((team, index) => index === ownIndex
-              ? nothing : this.resultTeam(team, view.seats[index]!.id, format(team.meanScore)))}
+              ? nothing : this.resultTeam(team, view.seats[index]!.id, format(team.meanScore), alternate))}
           </div>`,
         }) : nothing}
       </section>
@@ -1322,7 +1399,8 @@ class OnlineRoom extends LitElement {
       <div class="tb-room-active">
         ${this.roomHeader(view)}
         ${toolLayout(this.builder, html`${seat}${running ? overview : nothing}`, nothing,
-          running ? this.result(view, status) : overview,
+          view.run?.alternate ? html`<div class="stack">${this.result(view, status)}${this.result(view, status, "alternate")}</div>`
+            : running ? this.result(view, status) : overview,
           { inlineConditions: order, validate: false })}
       </div>
     `;

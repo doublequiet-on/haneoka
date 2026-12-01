@@ -1,9 +1,18 @@
 // L3 — GEB
 // Input: Room URL, this browser's seat token and the room service responses.
-// Output: Current round, seat readiness, the caller’s input and host solver inputs with the target player index.
+// Output: Current round, seat readiness, the caller’s input, frozen solver inputs and both room checkpoint streams.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
 // Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint } from "../../lib/team-builder/cooperative-room";
+
+type RoomRunProgress = Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null };
+type RoomRun = RoomRunProgress & { id: string; revision: number; alternate?: RoomRunProgress };
+
+function olderCheckpoint(previous?: RoomRunProgress | null, incoming?: RoomRunProgress | null) {
+  return previous && (!incoming || incoming.work < previous.work ||
+    previous.complete && !incoming.complete ||
+    incoming.work === previous.work && previous.result !== null && incoming.result === null);
+}
 
 export interface RoomView {
   roomId: string;
@@ -13,9 +22,7 @@ export interface RoomView {
   revision: number;
   round: number;
   seats: { id: number; ready: boolean; version: number; difficulty?: number | null }[];
-  run:
-    | ({ id: string; revision: number } & Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null })
-    | null;
+  run: RoomRun | null;
   expiresAt: number;
 }
 interface SeatKey {
@@ -143,8 +150,8 @@ export class RoomConnection {
       previous &&
       (view.revision < previous.revision ||
         (view.revision === previous.revision &&
-          previous.run &&
-          (!view.run || view.run.work < previous.run.work || (previous.run.complete && !view.run.complete))))
+          (olderCheckpoint(previous.run, view.run) ||
+            olderCheckpoint(previous.run?.alternate, view.run?.alternate))))
     )
       return;
     this.acceptedRequest = sequence;
@@ -198,11 +205,11 @@ export class RoomConnection {
     if (!signal.aborted) this.accept(view, seq);
     return view;
   }
-  progressWriter(run: NonNullable<RoomView["run"]>, signal: AbortSignal, stopCalculation: () => void) {
+  progressWriter(run: RoomRun, signal: AbortSignal, stopCalculation: () => void, alternate = false) {
     let pending: RoomCheckpoint | undefined;
     let writing: Promise<void> | undefined;
     let failure: { error: unknown } | undefined;
-    let sentTeam = !!run.result?.teams;
+    let sentTeam = !!(alternate ? run.alternate : run)?.result?.teams;
     let nextReport: number | undefined;
 
     const send = (flush = false) => {
@@ -215,7 +222,7 @@ export class RoomConnection {
       pending = undefined;
       sentTeam ||= firstTeam;
       nextReport = now + pollIntervalMs;
-      writing = this.mutate("/progress", "PUT", { revision: run.revision, runId: run.id, ...step }, signal)
+      writing = this.mutate(alternate ? "/alternate-progress" : "/progress", "PUT", { revision: run.revision, runId: run.id, ...step }, signal)
         .then(() => {}, (error: unknown) => {
           failure = { error };
           stopCalculation();

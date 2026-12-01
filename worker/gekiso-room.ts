@@ -1,12 +1,15 @@
 // L3 — GEB
 // Input: Same-origin /api/gekiso-rooms/:id requests with a per-seat bearer secret.
-// Output: Current round, seats, submissions, activity grade evidence and host inputs in occupied-seat order.
+// Output: Current round, seats, submissions, primary and alternate activity results, and host inputs in occupied-seat order.
 // Pos: [Map](L2.md); one SQLite Durable Object owns each room and expires it after 24 idle hours.
 // Effects/Dependencies: Reads bounded JSON bodies, persists seats and results in Durable Object storage, and schedules expiry.
 import { DurableObject } from "cloudflare:workers";
 import { readTeamBody, teamSameOrigin } from "./team-inventory";
 import type { RoomSettings } from "../src/lib/team-builder/room-settings";
-import { validRoomDifficulties, validRoomMissions, validRoomPlayer, validRoomResult, validRoomSettings } from "./gekiso-room-payload";
+import {
+  sameRoomFormation, validRoomDifficulties, validRoomMissions, validRoomPlayer, validRoomResult, validRoomSettings,
+  type RoomResultPayload,
+} from "./gekiso-room-payload";
 
 const DAY = 24 * 60 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -21,6 +24,8 @@ const METHODS: Record<string, string> = {
   "next-round": "POST",
   start: "POST",
   progress: "PUT",
+  "alternate-start": "POST",
+  "alternate-progress": "PUT",
   leave: "POST",
 };
 const json = (value: unknown, status = 200) =>
@@ -29,6 +34,7 @@ const fail = (status: number, code: string, message: string) => json({ error: { 
 const invalid = () => fail(400, "invalid_body", "Invalid room payload");
 const missing = () => fail(404, "room_missing", "Room no longer exists");
 const staleRun = () => fail(409, "stale_run", "Room inputs or run changed");
+const alternateUnavailable = () => fail(409, "alternate_unavailable", "No alternate search is available for this run");
 
 function route(request: Request) {
   const path = new URL(request.url).pathname.split("/");
@@ -58,7 +64,8 @@ export async function handleGekisoRoom(request: Request, env: Env): Promise<Resp
   return env.GEKISO_ROOMS.getByName(target.roomId).handle(target.roomId, target.action, digest, body);
 }
 
-type RoomRow = {
+type RunRow = { work: number; complete: number; result: string | null };
+type RoomRow = RunRow & {
   settings: string;
   round: number;
   difficulties: string | null;
@@ -66,14 +73,18 @@ type RoomRow = {
   expires: number;
   closed: number;
   run: string | null;
-  work: number;
-  complete: number;
-  result: string | null;
+  alternate_run: string | null;
+  alternate_work: number;
+  alternate_complete: number;
+  alternate_result: string | null;
 };
 type SeatRow = { id: number; version: number };
 type Body = Record<string, unknown>;
 const only = (body: Body, ...keys: string[]) =>
   Object.keys(body).length === keys.length && keys.every((key) => Object.hasOwn(body, key));
+
+const advancesRun = (current: RunRow, work: number, complete: boolean) =>
+  !current.complete && (work > current.work || (work === current.work && (complete || current.result === null)));
 
 export class GekisoRoom extends DurableObject<Env> {
   private get sql() {
@@ -94,6 +105,8 @@ export class GekisoRoom extends DurableObject<Env> {
     );
     this.sql.exec("CREATE TABLE IF NOT EXISTS departed (digest TEXT PRIMARY KEY, left_at INTEGER NOT NULL)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS round_config (id INTEGER PRIMARY KEY CHECK(id=1), number INTEGER NOT NULL, difficulties TEXT NOT NULL)");
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS alternate_run (
+      run TEXT PRIMARY KEY, work INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, result TEXT)`);
     if (!this.sql.exec("SELECT 1 FROM pragma_table_info('seats') WHERE name='needs_confirmation'").toArray().length) {
       this.sql.exec("ALTER TABLE seats ADD COLUMN needs_confirmation INTEGER NOT NULL DEFAULT 0");
       this.sql.exec("DROP INDEX IF EXISTS seats_status");
@@ -114,7 +127,10 @@ export class GekisoRoom extends DurableObject<Env> {
 
   private room() {
     return this.sql.exec<RoomRow>(
-      "SELECT room.*, COALESCE(round_config.number, 1) AS round, round_config.difficulties FROM room LEFT JOIN round_config USING(id)",
+      `SELECT room.*, COALESCE(round_config.number, 1) AS round, round_config.difficulties,
+       alternate_run.run AS alternate_run, COALESCE(alternate_run.work, 0) AS alternate_work,
+       COALESCE(alternate_run.complete, 0) AS alternate_complete, alternate_run.result AS alternate_result
+       FROM room LEFT JOIN round_config USING(id) LEFT JOIN alternate_run ON alternate_run.run=room.run`,
     ).toArray()[0];
   }
   private seats() {
@@ -123,6 +139,7 @@ export class GekisoRoom extends DurableObject<Env> {
     ).toArray();
   }
   private invalidate() {
+    this.sql.exec("DELETE FROM alternate_run");
     this.sql.exec("UPDATE room SET revision=revision+1, run=NULL, work=0, complete=0, result=NULL");
   }
   private clear() {
@@ -130,6 +147,7 @@ export class GekisoRoom extends DurableObject<Env> {
     this.sql.exec("DELETE FROM seats");
     this.sql.exec("DELETE FROM departed");
     this.sql.exec("DELETE FROM round_config");
+    this.sql.exec("DELETE FROM alternate_run");
   }
   private view(roomId: string, seatId: number) {
     const row = this.room()!;
@@ -148,6 +166,11 @@ export class GekisoRoom extends DurableObject<Env> {
             work: row.work,
             complete: !!row.complete,
             result: row.result ? JSON.parse(row.result) : null,
+            ...(row.alternate_run !== null ? { alternate: {
+              work: row.alternate_work,
+              complete: !!row.alternate_complete,
+              result: row.alternate_result ? JSON.parse(row.alternate_result) : null,
+            } } : {}),
           }
         : null,
       expiresAt: row.expires,
@@ -218,7 +241,8 @@ export class GekisoRoom extends DurableObject<Env> {
       if (seat.id === 1) {
         this.sql.exec("DELETE FROM seats");
         this.sql.exec("DELETE FROM departed");
-        this.sql.exec("UPDATE room SET closed=1, run=NULL, result=NULL");
+        this.sql.exec("UPDATE room SET closed=1");
+        this.invalidate();
       } else {
         this.sql.exec("DELETE FROM seats WHERE id=?", seat.id);
         this.sql.exec("INSERT INTO departed VALUES(?,?)", digest, now);
@@ -285,7 +309,8 @@ export class GekisoRoom extends DurableObject<Env> {
         this.invalidate();
       }
     }
-    if (action === "start" || action === "progress" || action === "inputs") {
+    if (action === "start" || action === "progress" || action === "inputs" ||
+        action === "alternate-start" || action === "alternate-progress") {
       if (seat.id !== 1) return fail(403, "host_required", "Only the host can compute for the room");
       if (action === "inputs") {
         if (!room.run) return staleRun();
@@ -305,6 +330,19 @@ export class GekisoRoom extends DurableObject<Env> {
         if (!room.run) this.sql.exec("UPDATE room SET run=?", body.runId);
       } else {
         if (body.runId !== room.run) return staleRun();
+        if (action === "alternate-start") {
+          if (!only(body, "revision", "runId")) return invalid();
+          const primary: RoomResultPayload | null = room.result && room.complete ? JSON.parse(room.result) : null;
+          const verification = primary?.gradeEvidence?.verification;
+          const requirement = settings.gradeRequirement;
+          if (!primary?.teams || !requirement || !verification ||
+              verification.hits * 100 >= verification.total * requirement.minimumRatePercent)
+            return alternateUnavailable();
+          this.sql.exec("INSERT OR IGNORE INTO alternate_run(run) VALUES(?)", room.run);
+          return this.view(roomId, seat.id);
+        }
+        const alternate = action === "alternate-progress";
+        if (alternate && room.alternate_run === null) return alternateUnavailable();
         if (
           !only(body, "revision", "runId", "work", "complete", "result") ||
           typeof body.work !== "number" ||
@@ -314,16 +352,22 @@ export class GekisoRoom extends DurableObject<Env> {
           !validRoomResult(body.result, seats.length, settings, body.complete)
         )
           return invalid();
+        if (alternate && body.result.teams) {
+          const primary: RoomResultPayload = JSON.parse(room.result!);
+          if (sameRoomFormation(primary.teams!, body.result.teams)) return invalid();
+        }
         // Retries and two host tabs may report an older checkpoint. Keep the furthest accepted one.
-        if (
-          !room.complete &&
-          (body.work > room.work || (body.work === room.work && (body.complete || room.result === null)))
-        )
+        const current = alternate
+          ? { work: room.alternate_work, complete: room.alternate_complete, result: room.alternate_result } : room;
+        if (advancesRun(current, body.work, body.complete))
           this.sql.exec(
-            "UPDATE room SET work=?, complete=?, result=?",
+            alternate
+              ? "UPDATE alternate_run SET work=?, complete=?, result=? WHERE run=?"
+              : "UPDATE room SET work=?, complete=?, result=? WHERE run=?",
             body.work,
             Number(body.complete),
             JSON.stringify(body.result),
+            body.runId,
           );
       }
     }
