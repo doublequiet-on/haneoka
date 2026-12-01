@@ -2378,6 +2378,7 @@
         "needPlayers": "至少两人加入，且每个人都已提交卡库后即可开始。",
         "pause": "暂停搜索",
         "continue": "继续搜索",
+        "continueFirstCloseAlternate": "继续首选，结束备选",
         "start": "开始计算",
         "confirmClose": "关闭房间并结束所有人的会话？",
         "confirmLeave": "退出房间并移除你提交的卡库？",

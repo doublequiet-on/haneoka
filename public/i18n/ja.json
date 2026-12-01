@@ -2378,6 +2378,7 @@
         "needPlayers": "2人以上が参加し、全員がカードを提出すると開始できます。",
         "pause": "探索を一時停止",
         "continue": "探索を再開",
+        "continueFirstCloseAlternate": "第1候補の探索を再開し、代替候補を終了",
         "start": "計算開始",
         "confirmClose": "全員のルームを閉じますか？",
         "confirmLeave": "退出して提出したカードを取り消しますか？",

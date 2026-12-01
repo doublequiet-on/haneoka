@@ -67,8 +67,10 @@ export interface RoomSearchSlice extends RoomSearchCounts {
 }
 export type RoomGradeSample = { hits: number; total: number };
 export type RoomGradeVerification = RoomGradeSample & { rewards?: RoomReward[]; rateWilson95?: [number, number] };
-export type RoomResultTeam = {
+export type RoomFormation = {
   leader: number; members: number[]; snaps: (number | null)[];
+};
+export type RoomResultTeam = RoomFormation & {
   power: number; score: number; meanScore: number; reward?: RoomReward;
 };
 
@@ -192,7 +194,7 @@ function gradeSample(result: NonNullable<RoomSearchSlice["gradeResult"]>): RoomG
   return result.hits === null ? null : { hits: result.hits, total: result.sampleCount };
 }
 
-function roomTeamSpecs(players: RoomPlayer[], teams: RoomResultTeam[]): TeamSpec[] {
+function roomTeamSpecs(players: RoomPlayer[], teams: RoomFormation[]): TeamSpec[] {
   function keys(cards: readonly { cardId: number; key: string }[]) {
     const byId = new Map(cards.map(card => [card.cardId, card.key]));
     if (byId.size !== cards.length) throw new Error("room-ambiguous-card-identity");
@@ -255,7 +257,7 @@ export async function verifyRoomTeams(data: TeamBuilderData, settings: RoomSetti
 
 /** A new browser session reconstructs the native cursor from the same seat order and seed up to the saved unit count. */
 export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettings, players: RoomPlayer[], resumeWork: number,
-  signal: AbortSignal, targetPlayerIndex?: number, excludedTeams?: RoomResultTeam[],
+  signal: AbortSignal, targetPlayerIndex?: number, excludedTeams?: RoomFormation[],
   searchStrategy?: RoomSearchStrategy): AsyncGenerator<RoomCheckpoint> {
   if (!Number.isSafeInteger(resumeWork) || resumeWork < 0) throw new Error("invalid-room-checkpoint");
   const cards = players.map(player => ({ boost: player.boost ?? settings.event?.boost, members: new Map(player.members.map(card => [card.key, card.cardId])),

@@ -1,10 +1,10 @@
 // L3 — GEB
 // Input: Room URL, this browser's seat token and the room service responses.
-// Output: Current round, seat readiness, frozen solver inputs and strategy, and both search and manual verification streams.
+// Output: Current round, seat readiness, frozen inputs and alternate source, and both search and manual verification streams.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
 // Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
-import type { RoomSettings, RoomPlayer, RoomCheckpoint, RoomGradeSample, RoomGradeVerification, RoomReward } from "../../lib/team-builder/cooperative-room";
-import { roomSearchStrategyHeader, type RoomSearchStrategy } from "../../lib/team-builder/room-settings";
+import type { RoomSettings, RoomPlayer, RoomCheckpoint, RoomFormation, RoomGradeSample, RoomGradeVerification, RoomReward } from "../../lib/team-builder/cooperative-room";
+import { roomAlternateIdHeader, roomSearchStrategyHeader, type RoomSearchStrategy } from "../../lib/team-builder/room-settings";
 
 export type RoomSearchKind = "primary" | "alternate";
 export type CurrentRoomCheck = {
@@ -19,7 +19,10 @@ export type RoomRunProgress = Omit<RoomCheckpoint, "result"> & {
   searchControl?: { epoch: number; state: "paused" | "active" };
   currentCheck?: CurrentRoomCheck;
 };
-type RoomRun = RoomRunProgress & { id: string; revision: number; searchStrategy?: RoomSearchStrategy; alternate?: RoomRunProgress };
+type RoomAlternateProgress = RoomRunProgress & {
+  source?: { id: string; work: number; epoch: number; checkId: string; teams: RoomFormation[] };
+};
+type RoomRun = RoomRunProgress & { id: string; revision: number; searchStrategy?: RoomSearchStrategy; alternate?: RoomAlternateProgress };
 
 export function roomCheckpoint(run: RoomView["run"] | undefined, kind: RoomSearchKind): RoomRunProgress | null | undefined {
   return kind === "alternate" ? run?.alternate : run;
@@ -29,6 +32,7 @@ export function roomSearchStamp(run: RoomRun, kind: RoomSearchKind) {
   return {
     revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy,
     kind, searchEpoch: roomCheckpoint(run, kind)?.searchControl?.epoch,
+    alternateId: kind === "alternate" ? run.alternate?.source?.id : undefined,
   };
 }
 
@@ -43,6 +47,14 @@ function olderCheckpoint(previous?: RoomRunProgress | null, incoming?: RoomRunPr
   return oldEpoch === newEpoch && !incoming.complete && !!check &&
     (!incoming.currentCheck || incoming.currentCheck.work < check.work ||
       check.id === incoming.currentCheck.id && !!check.verification && !incoming.currentCheck.verification);
+}
+
+function olderAlternate(previous: RoomRun | null, incoming: RoomRun | null) {
+  const oldAlternate = previous?.alternate, nextAlternate = incoming?.alternate;
+  if (oldAlternate && oldAlternate.source?.id !== nextAlternate?.source?.id) {
+    return !oldAlternate.source || (incoming?.searchControl?.epoch ?? 0) <= (previous?.searchControl?.epoch ?? 0);
+  }
+  return olderCheckpoint(oldAlternate, nextAlternate);
 }
 
 export interface RoomView {
@@ -157,7 +169,7 @@ export class RoomConnection {
   }
 
   async request<T>(path: string, method = "GET", body?: unknown, signal = this.signal,
-    searchStrategy?: RoomSearchStrategy): Promise<T> {
+    inputHeaders?: { searchStrategy?: RoomSearchStrategy; alternateId?: string }): Promise<T> {
     if (!this.key) throw new RoomRequestError("invalid_seat", "Missing seat");
     const res = await fetch("/api/gekiso-rooms/" + this.id + path, {
       method,
@@ -167,7 +179,8 @@ export class RoomConnection {
       headers: {
         Authorization: "Bearer " + this.key.token,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(searchStrategy ? { [roomSearchStrategyHeader]: searchStrategy } : {}),
+        ...(inputHeaders?.searchStrategy ? { [roomSearchStrategyHeader]: inputHeaders.searchStrategy } : {}),
+        ...(inputHeaders?.alternateId ? { [roomAlternateIdHeader]: inputHeaders.alternateId } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
@@ -185,7 +198,7 @@ export class RoomConnection {
       (view.revision < previous.revision ||
         (view.revision === previous.revision &&
           (olderCheckpoint(previous.run, view.run) ||
-            olderCheckpoint(previous.run?.alternate, view.run?.alternate))))
+            olderAlternate(previous.run, view.run))))
     )
       return;
     this.acceptedRequest = sequence;
@@ -244,7 +257,7 @@ export class RoomConnection {
     let writing: Promise<void> | undefined;
     let failure: { error: unknown } | undefined;
     const checkpoint = roomCheckpoint(run, alternate ? "alternate" : "primary");
-    const searchEpoch = checkpoint?.searchControl?.epoch;
+    const { searchEpoch, alternateId } = roomSearchStamp(run, alternate ? "alternate" : "primary");
     let sentTeam = !!checkpoint?.result?.teams;
     let nextReport: number | undefined;
 
@@ -259,7 +272,7 @@ export class RoomConnection {
       sentTeam ||= firstTeam;
       nextReport = now + pollIntervalMs;
       writing = this.mutate(alternate ? "/alternate-progress" : "/progress", "PUT", {
-        revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy, searchEpoch, ...step,
+        revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy, searchEpoch, alternateId, ...step,
       }, signal)
         .then(() => {}, (error: unknown) => {
           failure = { error };
@@ -287,14 +300,14 @@ export class RoomConnection {
   submission(signal: AbortSignal) {
     return this.request<{ version: number; player: RoomPlayer | null }>("/submission", "GET", undefined, signal);
   }
-  inputs(signal: AbortSignal, searchStrategy?: RoomSearchStrategy) {
+  inputs(signal: AbortSignal, searchStrategy?: RoomSearchStrategy, alternateId?: string) {
     return this.request<{ revision: number; runId: string; players: RoomPlayer[]; targetPlayerIndex?: number;
-      searchStrategy?: RoomSearchStrategy }>(
+      searchStrategy?: RoomSearchStrategy; alternateId?: string }>(
       "/inputs",
       "GET",
       undefined,
       signal,
-      searchStrategy,
+      { searchStrategy, alternateId },
     );
   }
 }

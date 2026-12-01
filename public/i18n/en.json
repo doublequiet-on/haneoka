@@ -2383,6 +2383,7 @@
         "needPlayers": "At least two players must join and everyone must submit their cards.",
         "pause": "Pause search",
         "continue": "Continue search",
+        "continueFirstCloseAlternate": "Continue first search, end alternative",
         "start": "Start calculation",
         "invalidLink": "This invitation link is invalid.",
         "gone": "This room has closed or expired.",

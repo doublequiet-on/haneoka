@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
-// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence, and resumable primary and alternate search progress.
+// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat results, activity grade evidence, and resumable primary and alternate searches.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
 // Effects/Dependencies: Explicit submission shares calculation input. Saving a recommendation uses the local submission account or a confirmed destination for an older room.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
@@ -99,8 +99,10 @@ class OnlineRoom extends LitElement {
     }
     if (this.search) {
       const checkpoint = roomCheckpoint(run, this.search.kind);
+      const alternateId = this.search.kind === "alternate" ? run?.alternate?.source?.id : undefined;
       if (run?.id !== this.search.id || run.revision !== this.search.revision ||
-        !checkpoint || checkpoint.complete || checkpoint.searchControl?.epoch !== this.search.epoch)
+        alternateId !== this.search.alternateId || !checkpoint || checkpoint.complete ||
+        checkpoint.searchControl?.epoch !== this.search.epoch)
         this.search.controller.abort();
     }
     if (this.checking) {
@@ -133,7 +135,10 @@ class OnlineRoom extends LitElement {
   private confirmLeave = false;
   private confirmSave?: { save: RoomTeamSave; accountName: string };
   private workspace?: HTMLElement;
-  private search?: { kind: RoomSearchKind; id: string; revision: number; epoch?: number; controller: AbortController; pause: () => void };
+  private search?: {
+    kind: RoomSearchKind; id: string; revision: number; epoch?: number; alternateId?: string;
+    controller: AbortController; pause: () => void;
+  };
   private checking?: { kind: RoomSearchKind; id: string; controller: AbortController };
   private songs?: { owner: TeamBuilder["publicData"]; catalog: TeamBuilder["catalog"]; charts: SongRef[] };
 
@@ -499,11 +504,24 @@ class OnlineRoom extends LitElement {
       }
     });
   }
-  private canFindAlternate(view: RoomView) {
+  private alternateStartSource(view: RoomView) {
     const requirement = view.settings.gradeRequirement;
-    const original = view.run?.complete ? view.run.result : null;
-    const verification = original?.gradeEvidence?.verification;
-    return !!(requirement && original?.teams && verification && belowGrade(verification, requirement));
+    const run = view.run;
+    if (!requirement || !run?.result?.teams) return;
+    if (run.complete) {
+      const verification = run.result.gradeEvidence?.verification;
+      if (verification && belowGrade(verification, requirement)) return {};
+      return;
+    }
+    const { searchControl, currentCheck } = run;
+    if (searchControl?.state === "paused" && currentCheck?.work === run.work &&
+      currentCheck.verification && belowGrade(currentCheck.verification, requirement) && this.hasCheckableTeam(view, run)) {
+      return { sourceWork: run.work, sourceEpoch: searchControl.epoch, sourceCheckId: currentCheck.id };
+    }
+  }
+
+  private canFindAlternate(view: RoomView) {
+    return !!(view.run?.alternate || this.alternateStartSource(view));
   }
 
   private hasCheckableTeam(view: RoomView, checkpoint?: RoomRunProgress | null) {
@@ -513,14 +531,17 @@ class OnlineRoom extends LitElement {
   }
 
   private async run(view: RoomView, kind: RoomSearchKind = "primary") {
-    const alternate = kind === "alternate";
-    if (alternate ? !this.canFindAlternate(view) : this.seatStatus(view) !== "ready" || view.settings.targetSeatId === null) return;
+    const alternate = kind === "alternate", original = view.run;
+    const source = alternate && !original?.alternate ? this.alternateStartSource(view) : undefined;
+    if (alternate ? !original || (!original.alternate && !source)
+      : this.seatStatus(view) !== "ready" || view.settings.targetSeatId === null) return;
     await this.action(async (scope) => {
       let active = view;
-      if (alternate && !view.run!.alternate) {
-        const { id: runId, searchStrategy } = view.run!;
-        active = await this.room.mutate("/alternate-start", "POST", { revision: view.revision, runId, searchStrategy }, scope);
-      } else if (!view.run) {
+      if (source && original) {
+        active = await this.room.mutate("/alternate-start", "POST", {
+          revision: view.revision, runId: original.id, searchStrategy: original.searchStrategy, ...source,
+        }, scope);
+      } else if (!original) {
         active = await this.room.mutate("/start", "POST", {
           revision: view.revision, runId: crypto.randomUUID(), searchStrategy: view.newRunSearchStrategy,
         }, scope);
@@ -543,21 +564,24 @@ class OnlineRoom extends LitElement {
         calculation.cancel();
       };
       const stamp = roomSearchStamp(run, kind);
-      this.search = { kind, id, revision, epoch: stamp.searchEpoch, controller, pause };
+      this.search = { kind, id, revision, epoch: stamp.searchEpoch, alternateId: stamp.alternateId, controller, pause };
       this.requestUpdate();
       const stop = () => controller.abort();
       scope.addEventListener("abort", stop, { once: true });
       const progress = this.room.progressWriter(run, signal, () => calculation.cancel(), alternate);
       try {
         try {
-          const { players, runId, revision: inputRevision, targetPlayerIndex, searchStrategy: inputStrategy } =
-            await this.room.inputs(workerSignal, searchStrategy);
-          if (runId !== id || inputRevision !== revision || inputStrategy !== searchStrategy)
+          const excluded = alternate
+            ? run.alternate?.source?.teams ?? (run.complete ? run.result?.teams : undefined)
+            : undefined;
+          if (alternate && !excluded) throw new RoomRequestError("stale_run", "Changed room");
+          const { players, runId, revision: inputRevision, targetPlayerIndex, searchStrategy: inputStrategy, alternateId } =
+            await this.room.inputs(workerSignal, searchStrategy, stamp.alternateId);
+          if (runId !== id || inputRevision !== revision || inputStrategy !== searchStrategy || alternateId !== stamp.alternateId)
             throw new RoomRequestError("stale_run", "Changed room");
           const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
-          const excluded = alternate ? run.result!.teams! : undefined;
           for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work,
-            workerSignal, targetPlayerIndex, excluded, searchStrategy)) {
+            workerSignal, targetPlayerIndex, excluded ?? undefined, searchStrategy)) {
             if (workerSignal.aborted) break;
             progress.offer(step);
           }
@@ -601,8 +625,10 @@ class OnlineRoom extends LitElement {
       this.checking = { kind, id: check.id, controller };
       this.requestUpdate();
       try {
-        const { players, runId, revision, targetPlayerIndex, searchStrategy } = await this.room.inputs(signal, stamp.searchStrategy);
-        if (runId !== stamp.runId || revision !== stamp.revision || searchStrategy !== stamp.searchStrategy)
+        const { players, runId, revision, targetPlayerIndex, searchStrategy, alternateId } =
+          await this.room.inputs(signal, stamp.searchStrategy, stamp.alternateId);
+        if (runId !== stamp.runId || revision !== stamp.revision || searchStrategy !== stamp.searchStrategy ||
+          alternateId !== stamp.alternateId)
           throw new RoomRequestError("stale_run", "Changed room");
         const { verifyRoomTeams } = await import("../../lib/team-builder/cooperative-room");
         const verification = await verifyRoomTeams(this.builder.publicData!, active.settings, players, accepted.result.teams, signal, targetPlayerIndex);
@@ -1513,7 +1539,10 @@ class OnlineRoom extends LitElement {
   }
   private searchAction(view: RoomView, ready: boolean) {
     if (!view.host || view.run?.complete) return nothing;
-    const searching = !!this.search;
+    const searching = this.search?.kind === "primary";
+    const label = searching ? this.t("pause", "Pause search")
+      : view.run?.alternate?.source ? this.t("continueFirstCloseAlternate", "Continue first search, end alternative")
+        : view.run ? this.t("continue", "Continue search") : this.t("start", "Start calculation");
     return html`
       <button
         class=${`button ${searching ? "button--tonal" : "button--filled"} button--full tb-run__button`}
@@ -1525,9 +1554,7 @@ class OnlineRoom extends LitElement {
           else void this.run(view);
         }}
       >
-        ${searching
-          ? this.t("pause", "Pause search")
-          : view.run ? this.t("continue", "Continue search") : this.t("start", "Start calculation")}
+        ${label}
       </button>
     `;
   }

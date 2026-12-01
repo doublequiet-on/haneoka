@@ -2378,6 +2378,7 @@
         "needPlayers": "두 명 이상 참가하고 모두 카드를 제출하면 시작할 수 있어요.",
         "pause": "탐색 일시 정지",
         "continue": "탐색 계속",
+        "continueFirstCloseAlternate": "첫 편성 탐색 계속, 대체 편성 종료",
         "start": "계산 시작",
         "confirmClose": "모두의 방을 닫을까요?",
         "confirmLeave": "방을 나가고 제출한 카드를 삭제할까요?",

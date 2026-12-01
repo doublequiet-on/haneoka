@@ -2378,6 +2378,7 @@
         "needPlayers": "至少兩人加入，且每個人都送出卡庫後即可開始。",
         "pause": "暫停搜尋",
         "continue": "繼續搜尋",
+        "continueFirstCloseAlternate": "繼續首選，結束備選",
         "start": "開始計算",
         "confirmClose": "關閉房間並結束所有人的連線？",
         "confirmLeave": "離開房間並移除你送出的卡庫？",

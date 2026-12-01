@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Room settings, seat inventory or public solver progress from a browser.
-// Output: Accept room settings, player inputs, search progress and independent locked-team verification receipts.
+// Output: Validate room settings, seat inventories, frozen formations, search progress, and locked-team receipts.
 // Pos: [Map](L2.md); validated before the Durable Object persists any player data.
 // Effects/Dependencies: Validates JSON values without reading storage or making requests.
 import { roomVerificationSampleCount, type RoomSettings } from "../src/lib/team-builder/room-settings";
@@ -149,7 +149,7 @@ export type CurrentCheck = {
   id: string; work: number; search: GradeCount; searchRewards: SeatReward[]; verification: CheckedGrade | null;
 };
 type CombinationCount = number | string;
-type SeatFormation = { leader: number; members: number[]; snaps: (number | null)[] };
+export type SeatFormation = { leader: number; members: number[]; snaps: (number | null)[] };
 export type RoomResultPayload = {
   phase: string;
   teams: (SeatFormation & { reward?: SeatReward })[] | null;
@@ -213,6 +213,16 @@ export function validRoomResult(v: unknown, seats: number, settings: RoomSetting
   if (draws && draws.completed > draws.total) return false;
   return search !== null && search.total === sampleCount &&
     search.hits * 100 >= search.total * requirement.minimumRatePercent && complete === (verification !== null);
+}
+
+export function ownedFormation(team: SeatFormation, player: { members: { cardId: number }[]; snaps: { cardId: number }[] }) {
+  const members = new Set(player.members.map(card => card.cardId));
+  const snaps = new Set(player.snaps.map(card => card.cardId));
+  const equipped = team.snaps.filter(id => id !== null);
+  return members.size === player.members.length && snaps.size === player.snaps.length &&
+    team.members.includes(team.leader) && new Set(team.members).size === team.members.length &&
+    new Set(equipped).size === equipped.length &&
+    team.members.every(id => members.has(id)) && equipped.every(id => snaps.has(id));
 }
 
 export function sameRoomFormation(first: SeatFormation[], second: SeatFormation[]) {
