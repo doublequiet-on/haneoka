@@ -110,11 +110,14 @@ export function renderScoreGoal(host: TeamBuilder, s: BuildSettings, set: (patch
 
 export const scoreRankName = (rank: number) => ["", "< C", "< C", "C", "B", "A", "S", "SS"][rank] ?? "";
 
-export function rankTargetControl(host: TeamBuilder, rank: number | null, other: string | null, onSelect: (rank: number | null) => void, label: string) {
+export function rankTargetControl(
+  host: TeamBuilder, rank: number | null, other: string | null, onSelect: (rank: number | null) => void, label: string,
+  { ranks = PLAYER_SCORE_RANKS, disabled = false }: { ranks?: readonly number[]; disabled?: boolean } = {},
+) {
   return choiceField({
     type: "select", label, value: String(rank ?? 0),
-    options: [...(other === null ? [] : [{ value: "0", label: other }]),
-      ...PLAYER_SCORE_RANKS.map(value => ({ value: String(value), label: scoreRankName(value) }))],
+    options: [...(other === null ? [] : [{ value: "0", label: other, disabled }]),
+      ...ranks.map(value => ({ value: String(value), label: value === 2 ? "D" : scoreRankName(value), disabled }))],
     onSelect: value => onSelect(Number(value) || null),
   });
 }

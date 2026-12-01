@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Same-origin /api/gekiso-rooms/:id requests with a per-seat bearer secret.
-// Output: Current round, seat readiness, caller submission, results and host inputs in occupied-seat order.
+// Output: Current round, seats, submissions, activity grade evidence and host inputs in occupied-seat order.
 // Pos: [Map](L2.md); one SQLite Durable Object owns each room and expires it after 24 idle hours.
 // Effects/Dependencies: Reads bounded JSON bodies, persists seats and results in Durable Object storage, and schedules expiry.
 import { DurableObject } from "cloudflare:workers";
@@ -223,8 +223,11 @@ export class GekisoRoom extends DurableObject<Env> {
         this.sql.exec("DELETE FROM seats WHERE id=?", seat.id);
         this.sql.exec("INSERT INTO departed VALUES(?,?)", digest, now);
         if (settings.targetSeatId === seat.id) {
-          delete settings.targetSeatId;
-          settings.objective = "meanScore";
+          if (settings.event) settings.targetSeatId = null;
+          else {
+            delete settings.targetSeatId;
+            settings.objective = "meanScore";
+          }
           this.sql.exec("UPDATE room SET settings=?", JSON.stringify(settings));
         }
         this.invalidate();
@@ -244,7 +247,8 @@ export class GekisoRoom extends DurableObject<Env> {
           !validRoomSettings(next) || !validRoomDifficulties(availableDifficulties) || !validRoomMissions(availableSkillRoleMissions) ||
           !availableDifficulties.includes(next.song.difficulty) || next.server !== settings.server ||
           next.releaseId !== settings.releaseId || next.sourceId !== settings.sourceId ||
-          (next.targetSeatId !== undefined && !this.seats().some(s => s.id === next.targetSeatId))) return invalid();
+          (next.targetSeatId === null && settings.targetSeatId !== null) ||
+          (typeof next.targetSeatId === "number" && !this.seats().some(s => s.id === next.targetSeatId))) return invalid();
       const songChanged = next.song.songId !== settings.song.songId;
       const eventChanged = next.event?.eventId !== settings.event?.eventId;
       const boostChanged = next.event?.boost !== settings.event?.boost;
@@ -287,13 +291,15 @@ export class GekisoRoom extends DurableObject<Env> {
         if (!room.run) return staleRun();
         const rows = this.sql.exec<{ id: number; player: string }>("SELECT id, player FROM seats ORDER BY id").toArray();
         return json({ revision: room.revision, runId: room.run, players: rows.map(s => JSON.parse(s.player)),
-          ...(settings.targetSeatId !== undefined ? { targetPlayerIndex: rows.findIndex(s => s.id === settings.targetSeatId) } : {}) });
+          ...(typeof settings.targetSeatId === "number" ? { targetPlayerIndex: rows.findIndex(s => s.id === settings.targetSeatId) } : {}) });
       }
       if (body.revision !== room.revision) return staleRun();
       if (typeof body.runId !== "string" || !UUID.test(body.runId)) return invalid();
       const seats = this.seats();
       if (action === "start") {
         if (!only(body, "revision", "runId")) return invalid();
+        if (settings.targetSeatId === null)
+          return fail(409, "reward_target_required", "Choose a reward target before starting");
         if (seats.length < 2 || seats.some((s) => !s.ready))
           return fail(409, "seats_not_ready", "At least two submitted seats are required");
         if (!room.run) this.sql.exec("UPDATE room SET run=?", body.runId);
@@ -305,7 +311,7 @@ export class GekisoRoom extends DurableObject<Env> {
           !Number.isSafeInteger(body.work) ||
           body.work < 0 ||
           typeof body.complete !== "boolean" ||
-          !validRoomResult(body.result, seats.length, event)
+          !validRoomResult(body.result, seats.length, settings, body.complete)
         )
           return invalid();
         // Retries and two host tabs may report an older checkpoint. Keep the furthest accepted one.

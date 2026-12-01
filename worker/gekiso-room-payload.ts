@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Room settings, seat inventory or public solver progress from a browser.
-// Output: Accept only the fields consumed by the cooperative solver and room results.
+// Output: Accept room settings, player inputs and run results, including activity grade evidence.
 // Pos: [Map](L2.md); validated before the Durable Object persists any player data.
 // Effects/Dependencies: Validates JSON values without reading storage or making requests.
 import type { RoomSettings } from "../src/lib/team-builder/room-settings";
@@ -88,6 +88,7 @@ const constraints = shape(
 const accuracy = shape({ just: rate, great: rate, missEvery: integer() });
 const liveBoost: Check = (v) => integer(0, 5)(v) || v === 10;
 const eventSetup = shape({ eventId: integer(1, 2147483647), boost: liveBoost });
+const gradeRequirement = shape({ minimumRank: integer(2, 7), minimumRatePercent: integer(0, 100) });
 const settingsShape = shape(
   {
     server: oneOf("jp", "intl"),
@@ -95,13 +96,20 @@ const settingsShape = shape(
     song: shape({ songId: integer(1), difficulty }),
     objective: oneOf("meanScore", "seatMeanScore", "ssRate", "eventPoints", "eventBadges"),
   },
-  { sourceId: text, event: eventSetup, targetSeatId: integer(1, 5), sampling: shape({ seed, count: integer(1, 4096), skillOrders: oneOf("fixed", "uniform") }) },
+  {
+    sourceId: text,
+    event: eventSetup,
+    targetSeatId: nullable(integer(1, 5)),
+    gradeRequirement,
+    sampling: shape({ seed, count: integer(1, 4096), skillOrders: oneOf("fixed", "uniform") }),
+  },
 );
 export const validRoomSettings = (v: unknown): v is RoomSettings => {
   if (!settingsShape(v)) return false;
-  const { objective, event, targetSeatId } = v as JsonObject;
-  return (objective === "eventPoints" || objective === "eventBadges") === (event !== undefined) &&
-    (objective === "seatMeanScore") === (targetSeatId !== undefined);
+  const { objective, event, targetSeatId, gradeRequirement } = v as RoomSettings;
+  if (objective === "eventPoints" || objective === "eventBadges") return event !== undefined;
+  return event === undefined && gradeRequirement === undefined &&
+    (objective === "seatMeanScore" ? typeof targetSeatId === "number" : targetSeatId === undefined);
 };
 const playerShape = shape(
   {
@@ -134,8 +142,19 @@ const publicTeam = (event: boolean) => shape({
   meanScore: number,
   ...(event ? { reward } : {}),
 });
-export const validRoomResult = (v: unknown, seats: number, event: boolean) =>
-  shape({
+type GradeCount = { hits: number; total: number };
+const gradeCountShape = shape({ hits: integer(0, 4096), total: integer(1, 4096) });
+const gradeCount: Check = (v) => {
+  if (!gradeCountShape(v)) return false;
+  const { hits, total } = v as GradeCount;
+  return hits <= total;
+};
+const gradeEvidence = shape({ search: nullable(gradeCount), verification: nullable(gradeCount) });
+
+export function validRoomResult(v: unknown, seats: number, settings: RoomSettings, complete: boolean) {
+  const event = settings.event !== undefined;
+  const requirement = settings.gradeRequirement;
+  if (!shape({
     phase: text,
     evaluated: (n) => integer()(n) || (typeof n === "string" && /^\d{1,64}$/u.test(n)),
     upperBound: event ? nullable(number) : number,
@@ -145,4 +164,13 @@ export const validRoomResult = (v: unknown, seats: number, event: boolean) =>
     ssRate: nullable(rate),
     sampleCount: integer(0, 4096),
     ssThreshold: nullable(number),
-  })(v);
+    ...(requirement ? { gradeEvidence } : {}),
+  })(v)) return false;
+  if (!requirement) return true;
+  const { teams, sampleCount, gradeEvidence: { search, verification } } = v as {
+    teams: unknown; sampleCount: number; gradeEvidence: { search: GradeCount | null; verification: GradeCount | null };
+  };
+  if (teams === null) return search === null && verification === null;
+  return search !== null && search.total === sampleCount &&
+    search.hits * 100 >= search.total * requirement.minimumRatePercent && complete === (verification !== null);
+}

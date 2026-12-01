@@ -4,6 +4,7 @@
 // Pos: [Map](L2-2.md); a target seat is a room ID, independent of solver input order.
 // Effects/Dependencies: Type declarations only.
 export type RoomRewardObjective = "eventPoints" | "eventBadges";
+export type RoomGradeRequirement = { minimumRank: number; minimumRatePercent: number };
 export type RoomEvent = { eventId: number; boost: number };
 
 export interface RoomSettings {
@@ -12,7 +13,9 @@ export interface RoomSettings {
   sourceId?: string;
   song: { songId: number; difficulty: number };
   objective: "meanScore" | "seatMeanScore" | "ssRate" | RoomRewardObjective;
-  targetSeatId?: number;
+  /** In an event room, null means the player chosen for rewards has left. */
+  targetSeatId?: number | null;
+  gradeRequirement?: RoomGradeRequirement;
   event?: RoomEvent;
   sampling?: { seed: number; count: number; skillOrders: "fixed" | "uniform" };
 }

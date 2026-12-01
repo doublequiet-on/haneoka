@@ -1,6 +1,6 @@
 // L3 — GEB
-// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动目标和逐席消耗、已保存的累计工作量。
-// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、可继续的整房进度。
+// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动目标、评级门槛和逐席消耗、已保存的累计工作量。
+// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索与独立复验命中数、可继续的整房进度。
 // Pos: [Map](L2-2.md)，激奏联机房与 Rust 联合搜索的浏览器接口。
 // Effects/Dependencies: 读取固定版本资料和谱面，独占一个引擎 Worker，取消时释放。
 import { throwIfAborted } from "../request-scope";
@@ -13,7 +13,7 @@ import type { RoomEvent, RoomRewardObjective, RoomSettings } from "./room-settin
 import { readSkillRoleLimits } from "./skill-roles";
 import { engineInputs, type BoxView, type OwnedMember, type OwnedSnap } from "./sync/box-view";
 
-export type { RoomEvent, RoomRewardObjective, RoomSettings } from "./room-settings";
+export type { RoomEvent, RoomGradeRequirement, RoomRewardObjective, RoomSettings } from "./room-settings";
 export type EventRoomDraft = { event: RoomEvent; objective: RoomRewardObjective; songs: SongRef[] };
 export type RoomReward = {
   points: number; badges: number; cp: number; boost: number; pointsBonus: number; badgeBonus: number;
@@ -34,11 +34,13 @@ export interface RoomPlayer extends RoomPlayerOptions {
   snaps: SnapInput[];
   player: PlayerInput;
 }
-export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "sampling" | "event"> & {
+export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "event" | "gradeRequirement"> & {
+  sampling?: NonNullable<RoomSettings["sampling"]> & { stream?: "validation" };
   players: RoomPlayer[];
   targetPlayerIndex?: number;
 };
 type Phase = "inventory" | "bounds" | "search" | "complete";
+const VERIFICATION_SAMPLE_COUNT = 64;
 export interface RoomSearchSlice {
   release: string;
   searchId: number;
@@ -51,9 +53,13 @@ export interface RoomSearchSlice {
   teams: { team: TeamSpec; power: number; score: number; reward?: Omit<RoomReward, "boost"> }[] | null;
   statistics: { meanTotal: number; meanScores: number[]; ssHits: number | null; ssRate: number | null } | null;
   sampleProgress: { sampleCount: number };
+  gradeResult?: { hits: number | null; sampleCount: number };
 }
+export type RoomGradeSample = { hits: number; total: number };
+
 export interface RoomResult {
-  phase: Phase;
+  phase: Phase | "verification";
+  gradeEvidence?: { search: RoomGradeSample | null; verification: RoomGradeSample | null };
   evaluated: number | string;
   upperBound: number | null;
   sampleCount: number;
@@ -137,7 +143,14 @@ function roomResult(slice: RoomSearchSlice, cards: { members: Map<string, number
     return value;
   };
   return {
-    phase, evaluated, upperBound, sampleCount: slice.sampleProgress.sampleCount, ssThreshold: slice.ss.roomThreshold ?? null,
+    phase, evaluated, upperBound,
+    ...(slice.gradeResult ? {
+      gradeEvidence: {
+        search: gradeSample(slice.gradeResult),
+        verification: null,
+      },
+    } : {}),
+    sampleCount: slice.sampleProgress.sampleCount, ssThreshold: slice.ss.roomThreshold ?? null,
     teams: slice.teams?.map(({ team, power, score, reward }, index) => {
       const seat = cards[index]!;
       return { leader: id(seat.members, team.leader), members: team.members.map(key => id(seat.members, key)),
@@ -145,6 +158,10 @@ function roomResult(slice: RoomSearchSlice, cards: { members: Map<string, number
     }) ?? null,
     meanTotal: statistics?.meanTotal ?? null, ssHits: statistics?.ssHits ?? null, ssRate: statistics?.ssRate ?? null,
   };
+}
+
+function gradeSample(result: NonNullable<RoomSearchSlice["gradeResult"]>): RoomGradeSample | null {
+  return result.hits === null ? null : { hits: result.hits, total: result.sampleCount };
 }
 
 /** A new browser session reconstructs the native cursor from the same seat order and seed up to the saved unit count. */
@@ -160,20 +177,50 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
   const dispose = () => engine.dispose();
   signal.addEventListener("abort", dispose, { once: true });
   try {
-    const { song, objective, sampling, event } = settings;
+    const { song, objective, sampling, event, gradeRequirement } = settings;
+    const request: RoomSearchInput = { song, objective, sampling, event, gradeRequirement, targetPlayerIndex, players };
     let work = 0;
-    let slice = await engine.roomSearchStart({ song, objective, targetPlayerIndex, sampling, event, players }, 0, 0);
+    let selected: RoomResult | undefined;
+    let slice = await engine.roomSearchStart(request, 0, 0);
     while (true) {
       throwIfAborted(signal);
       if (slice.release !== settings.releaseId) throw new Error("room-release-mismatch");
       work += slice.stepWork;
-      if (!Number.isSafeInteger(work) || slice.complete && work < resumeWork) throw new Error("invalid-room-checkpoint");
-      if (work > resumeWork || slice.complete) yield { work, complete: slice.complete, result: roomResult(slice, cards) };
-      if (slice.complete) return;
+      if (!Number.isSafeInteger(work)) throw new Error("invalid-room-checkpoint");
+      const startVerification = !selected && slice.complete && !!gradeRequirement && !!slice.teams;
+      let result: RoomResult;
+      if (selected) {
+        const verification = slice.complete && slice.gradeResult ? gradeSample(slice.gradeResult) : null;
+        if (slice.complete && !verification) throw new Error("room-grade-verification-missing");
+        result = {
+          ...selected,
+          phase: slice.complete ? "complete" : "verification",
+          gradeEvidence: { search: selected.gradeEvidence!.search, verification },
+        };
+      } else {
+        result = roomResult(slice, cards);
+        if (startVerification) result.phase = "verification";
+      }
+      const complete = slice.complete && !startVerification;
+      if (complete && work < resumeWork) throw new Error("invalid-room-checkpoint");
+      if (work > resumeWork || complete) yield { work, complete, result };
+      if (complete) return;
       throwIfAborted(signal);
-      const budget = work < resumeWork ? Math.min(16384, resumeWork - work) : 16384;
-      slice = await engine.roomSearchStep(slice.searchId, budget, 160);
-      if (slice.stepWork === 0 && !slice.complete) throw new Error("room-search-stalled");
+      if (startVerification) {
+        selected = result;
+        slice = await engine.roomSearchStart({
+          ...request,
+          sampling: {
+            seed: sampling?.seed ?? 0, count: VERIFICATION_SAMPLE_COUNT,
+            skillOrders: sampling?.skillOrders ?? "uniform", stream: "validation",
+          },
+          players: players.map((player, index) => ({ ...player, lockedTeam: slice.teams![index]!.team })),
+        }, 0, 0);
+      } else {
+        const budget = work < resumeWork ? Math.min(16384, resumeWork - work) : 16384;
+        slice = await engine.roomSearchStep(slice.searchId, budget, 160);
+        if (slice.stepWork === 0 && !slice.complete) throw new Error("room-search-stalled");
+      }
     }
   } finally {
     signal.removeEventListener("abort", dispose);
