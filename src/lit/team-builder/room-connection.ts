@@ -5,7 +5,7 @@
 // Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint } from "../../lib/team-builder/cooperative-room";
 
-type RoomRunProgress = Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null };
+export type RoomRunProgress = Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null };
 type RoomRun = RoomRunProgress & { id: string; revision: number; alternate?: RoomRunProgress };
 
 function olderCheckpoint(previous?: RoomRunProgress | null, incoming?: RoomRunProgress | null) {

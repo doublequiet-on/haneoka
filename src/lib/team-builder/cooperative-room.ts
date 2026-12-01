@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动条件、首选阵容的排除项和已保存的累计工作量。
-// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索及独立复验的命中数与奖励、可继续的整房进度。
+// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索及独立复验的命中数与奖励、可续算的候选、组合和独立复验进度。
 // Pos: [Map](L2-2.md)，激奏联机房与 Rust 联合搜索的浏览器接口。
 // Effects/Dependencies: 读取固定版本资料和谱面，独占一个引擎 Worker，取消时释放。
 import { throwIfAborted } from "../request-scope";
@@ -41,19 +41,27 @@ export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "event" 
   excludeFormation?: TeamSpec[];
 };
 type Phase = "inventory" | "bounds" | "search" | "complete";
+
+export type RoomCombinationCount = number | string;
+type RoomSearchCounts = {
+  evaluated: RoomCombinationCount;
+  candidateCounts?: number[];
+  totalCombinations?: RoomCombinationCount | null;
+  pruned?: RoomCombinationCount;
+};
+export type RoomVerificationSamples = { completed: number; total: number };
 const VERIFICATION_SAMPLE_COUNT = 64;
-export interface RoomSearchSlice {
+export interface RoomSearchSlice extends RoomSearchCounts {
   release: string;
   searchId: number;
   stepWork: number;
   complete: boolean;
   phase: Phase;
   upperBound: number | null;
-  evaluated: number | string;
   ss: { roomThreshold?: number };
   teams: { team: TeamSpec; power: number; score: number; reward?: Omit<RoomReward, "boost"> }[] | null;
   statistics: { meanTotal: number; meanScores: number[]; ssHits: number | null; ssRate: number | null } | null;
-  sampleProgress: { sampleCount: number };
+  sampleProgress: { sampleCount: number; completedForCurrentCombination: number };
   gradeResult?: { hits: number | null; sampleCount: number; rateWilson95?: [number, number] };
 }
 export type RoomGradeSample = { hits: number; total: number };
@@ -63,10 +71,10 @@ export type RoomResultTeam = {
   power: number; score: number; meanScore: number; reward?: RoomReward;
 };
 
-export interface RoomResult {
+export interface RoomResult extends RoomSearchCounts {
   phase: Phase | "verification";
+  verificationSamples?: RoomVerificationSamples;
   gradeEvidence?: { search: RoomGradeSample | null; verification: RoomGradeVerification | null };
-  evaluated: number | string;
   upperBound: number | null;
   sampleCount: number;
   ssThreshold: number | null;
@@ -142,14 +150,14 @@ async function roomData(data: TeamBuilderData, settings: RoomSettings, signal: A
 }
 
 function roomResult(slice: RoomSearchSlice, cards: { members: Map<string, number>; snaps: Map<string, number>; boost?: number }[]): RoomResult {
-  const { phase, evaluated, upperBound, statistics } = slice;
+  const { phase, evaluated, candidateCounts, totalCombinations, pruned, upperBound, statistics } = slice;
   const id = (keys: Map<string, number>, key: string) => {
     const value = keys.get(key);
     if (value === undefined) throw new Error("room-result-card-missing");
     return value;
   };
   return {
-    phase, evaluated, upperBound,
+    phase, evaluated, candidateCounts, totalCombinations, pruned, upperBound,
     ...(slice.gradeResult ? {
       gradeEvidence: {
         search: gradeSample(slice.gradeResult),
@@ -224,14 +232,19 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
             ...reward!, boost: cards[index]!.boost!,
           })) };
         }
+        const { sampleCount: total, completedForCurrentCombination } = slice.sampleProgress;
         result = {
           ...selected,
           phase: slice.complete ? "complete" : "verification",
+          verificationSamples: { total, completed: slice.complete ? total : completedForCurrentCombination },
           gradeEvidence: { search: selected.gradeEvidence!.search, verification },
         };
       } else {
         result = roomResult(slice, cards);
-        if (startVerification) result.phase = "verification";
+        if (startVerification) {
+          result.phase = "verification";
+          result.verificationSamples = { completed: 0, total: VERIFICATION_SAMPLE_COUNT };
+        }
       }
       const complete = slice.complete && !startVerification;
       if (complete && work < resumeWork) throw new Error("invalid-room-checkpoint");

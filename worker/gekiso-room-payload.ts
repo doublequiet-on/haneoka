@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Room settings, seat inventory or public solver progress from a browser.
-// Output: Accept room settings, player inputs and run results, including activity grade evidence.
+// Output: Accept room settings, player inputs and run results, including exact search counts and separate verification progress.
 // Pos: [Map](L2.md); validated before the Durable Object persists any player data.
 // Effects/Dependencies: Validates JSON values without reading storage or making requests.
 import type { RoomSettings } from "../src/lib/team-builder/room-settings";
@@ -143,13 +143,20 @@ const publicTeam = (event: boolean) => shape({
   ...(event ? { reward } : {}),
 });
 type GradeCount = { hits: number; total: number };
+type CombinationCount = number | string;
 type SeatFormation = { leader: number; members: number[]; snaps: (number | null)[] };
 export type RoomResultPayload = {
   teams: SeatFormation[] | null;
   sampleCount: number;
   gradeEvidence?: { search: GradeCount | null; verification: GradeCount | null };
+  candidateCounts?: number[];
+  totalCombinations?: CombinationCount | null;
+  pruned?: CombinationCount;
+  verificationSamples?: { completed: number; total: number };
 };
 
+const combinationCount: Check = (v) => integer()(v) || (typeof v === "string" && /^\d{1,64}$/u.test(v));
+const verificationSamples = shape({ completed: integer(0, 4096), total: integer(1, 4096) });
 const gradeCount = (optional?: Fields): Check => {
   const counts = shape({ hits: integer(0, 4096), total: integer(1, 4096) }, optional);
   return (v) => {
@@ -171,7 +178,7 @@ export function validRoomResult(v: unknown, seats: number, settings: RoomSetting
   const requirement = settings.gradeRequirement;
   if (!shape({
     phase: text,
-    evaluated: (n) => integer()(n) || (typeof n === "string" && /^\d{1,64}$/u.test(n)),
+    evaluated: combinationCount,
     upperBound: event ? nullable(number) : number,
     teams: nullable(list(publicTeam(event), seats)),
     meanTotal: nullable(number),
@@ -180,11 +187,17 @@ export function validRoomResult(v: unknown, seats: number, settings: RoomSetting
     sampleCount: integer(0, 4096),
     ssThreshold: nullable(number),
     ...(requirement ? { gradeEvidence: gradeEvidence(seats) } : {}),
+  }, {
+    candidateCounts: list(integer(), seats),
+    totalCombinations: nullable(combinationCount),
+    pruned: combinationCount,
+    ...(requirement ? { verificationSamples } : {}),
   })(v)) return false;
   if (!requirement) return true;
-  const { teams, sampleCount, gradeEvidence: evidence } = v as RoomResultPayload;
+  const { teams, sampleCount, gradeEvidence: evidence, verificationSamples: draws } = v as RoomResultPayload;
   const { search, verification } = evidence!;
-  if (teams === null) return search === null && verification === null;
+  if (teams === null) return search === null && verification === null && draws === undefined;
+  if (draws && draws.completed > draws.total) return false;
   return search !== null && search.total === sampleCount &&
     search.hits * 100 >= search.total * requirement.minimumRatePercent && complete === (verification !== null);
 }

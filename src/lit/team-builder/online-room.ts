@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
-// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence, and a single alternate after a failed verification.
+// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence, and resumable primary and alternate search progress.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
 // Effects/Dependencies: Explicit submission shares calculation input. Saving a recommendation uses the local submission account or a confirmed destination for an older room.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
@@ -27,9 +27,9 @@ import { RequestScope } from "../../lib/request-scope";
 import { gameToolAccounts, legacyGameToolAccounts } from "../../lib/game-tool-account-store";
 import { availableOnServer, type Formation } from "../../lib/team-builder/song-comparison";
 import { engineInputs, type BoxView } from "../../lib/team-builder/sync/box-view";
-import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomGradeRequirement, type RoomGradeSample, type RoomPlayer, type RoomResult, type RoomReward, type RoomSettings } from "../../lib/team-builder/cooperative-room";
+import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomCombinationCount, type RoomGradeRequirement, type RoomGradeSample, type RoomPlayer, type RoomResult, type RoomReward, type RoomSettings } from "../../lib/team-builder/cooperative-room";
 import type { TeamBuilder } from "../team-builder";
-import { RoomConnection, RoomRequestError, lastRoomId, roomIdValid, type RoomView } from "./room-connection";
+import { RoomConnection, RoomRequestError, lastRoomId, roomIdValid, type RoomRunProgress, type RoomView } from "./room-connection";
 import { toolLayout } from "./tool-layout";
 
 import { separator } from "../../lib/natural-text";
@@ -94,6 +94,7 @@ class OnlineRoom extends LitElement {
       this.cardDetails.clear();
       this.otherTeamsOpen.clear();
       this.verificationRewardsOpen.clear();
+      this.searchProgressOpen.clear();
       this.confirmSave = undefined;
     }
     if (this.search && (run?.id !== this.search.id || run.revision !== this.search.revision ||
@@ -120,6 +121,7 @@ class OnlineRoom extends LitElement {
   private cardDetails = new Set<string>();
   private otherTeamsOpen = new Set<RoomSearchKind>();
   private verificationRewardsOpen = new Set<RoomSearchKind>();
+  private searchProgressOpen = new Set<RoomSearchKind>();
   private confirmLeave = false;
   private confirmSave?: { save: RoomTeamSave; accountName: string };
   private workspace?: HTMLElement;
@@ -166,6 +168,7 @@ class OnlineRoom extends LitElement {
       this.cardDetails.clear();
       this.otherTeamsOpen.clear();
       this.verificationRewardsOpen.clear();
+      this.searchProgressOpen.clear();
       this.confirmLeave = false;
       this.confirmSave = undefined;
       this.submitted = undefined;
@@ -1103,16 +1106,66 @@ class OnlineRoom extends LitElement {
       !searching && (this.busy || !!this.room.failure));
   }
 
+  private resultProgress(view: RoomView, run: RoomRunProgress, kind: RoomSearchKind) {
+    const { result, work, complete } = run;
+    const phase = result?.phase ?? "inventory";
+    const generating = phase === "inventory" || phase === "bounds";
+    const phaseLabel = complete || phase === "verification" ? this.t("complete", "Search complete")
+      : phase === "inventory" ? this.t("phaseInventory", "Preparing each player’s teams")
+      : phase === "bounds" ? this.t("phaseBounds", "Checking possible room scores")
+      : this.t("phaseSearch", "Comparing room combinations");
+    const format = new Intl.NumberFormat(this.locale).format;
+    const count = (value: RoomCombinationCount) => format(typeof value === "string" ? BigInt(value) : value);
+    const evaluated = result?.evaluated;
+    const total = result?.totalCombinations;
+    const evaluatedDisplay = evaluated === undefined ? null
+      : total == null ? count(evaluated) : `${count(evaluated)} / ${count(total)}`;
+    const pruned = result?.pruned;
+    const verification = result?.verificationSamples;
+    const evaluatedLabel = this.t("evaluatedCombinations", "Evaluated combinations");
+    const summary = generating || evaluatedDisplay === null
+      ? this.t("workDone", "{count} work units saved", { count: format(work) })
+      : `${evaluatedLabel} ${evaluatedDisplay}`;
+    return accordion({
+      id: kind === "primary" ? "tb-room-progress" : "tb-room-alternate-progress",
+      label: this.t("searchProgress", "Search progress"),
+      supportingText: html`${phaseLabel}${separator()}${summary}`,
+      expanded: this.searchProgressOpen.has(kind),
+      onExpandedChange: open => {
+        if (open) this.searchProgressOpen.add(kind);
+        else this.searchProgressOpen.delete(kind);
+        this.requestUpdate();
+      },
+      content: html`
+        <dl class="spec-list spec-list--numeric">
+          ${generating || evaluatedDisplay === null ? html`
+            <dt>${this.t("progressWorkUnits", "Completed work units")}</dt>
+            <dd data-room-progress="work">${format(work)}</dd>` : nothing}
+          ${evaluatedDisplay !== null ? html`
+            <dt>${evaluatedLabel}</dt>
+            <dd data-room-progress="evaluated">${evaluatedDisplay}</dd>` : nothing}
+          ${pruned !== undefined ? html`
+            <dt>${this.t("prunedCombinations", "Pruned combinations")}</dt>
+            <dd data-room-progress="pruned">${count(pruned)}</dd>` : nothing}
+          ${result?.candidateCounts?.map((n, index) => {
+            const { id } = view.seats[index]!;
+            return html`
+              <dt>${this.t("seatCandidates", "Seat {id} candidate teams", { id })}</dt>
+              <dd data-room-progress="candidates" data-room-progress-seat=${id}>${format(n)}</dd>`;
+          })}
+          ${verification ? html`
+            <dt>${this.t("verificationProgress", "Independent verification plays")}</dt>
+            <dd data-room-progress="verification">${format(verification.completed)} / ${format(verification.total)}</dd>` : nothing}
+        </dl>`,
+    });
+  }
+
   private result(view: RoomView, status: SeatStatus, kind: RoomSearchKind = "primary") {
     const alternate = kind === "alternate";
     const run = alternate ? view.run?.alternate : view.run;
     if (!run) return nothing;
     const prefix = alternate ? "tb-room-alternate-" : "tb-room-";
     const result = run.result;
-    const phase = !result || result.phase === "inventory"
-      ? this.t("phaseInventory", "Preparing each player’s teams")
-      : result.phase === "bounds" ? this.t("phaseBounds", "Checking possible room scores")
-      : this.t("phaseSearch", "Comparing room combinations");
     const format = new Intl.NumberFormat(this.locale, { maximumFractionDigits: 2 }).format;
     const ownIndex = view.seats.findIndex((seat) => seat.id === view.seatId);
     const myTeam = result?.teams?.[ownIndex];
@@ -1162,6 +1215,7 @@ class OnlineRoom extends LitElement {
     const grade = view.settings.gradeRequirement;
     const searchGrade = result?.gradeEvidence?.search;
     const verification = result?.gradeEvidence?.verification;
+    const checking = !verification && result?.verificationSamples;
     const verificationTotal = total(verification?.rewards);
     const verifiedTarget = verification?.rewards?.[targetIndex] ?? verificationTotal;
     const gradeStatus = grade && (
@@ -1202,13 +1256,18 @@ class OnlineRoom extends LitElement {
               <strong class="tb-metric__value tabular" data-room-metric=${ss ? "ss-hits" : targetTeam ? "target-seat-mean" : "mean"}>${ss
                 ? result.ssHits === null ? this.t("noThreshold", "Unavailable") : `${format(result.ssHits)} / ${format(result.sampleCount)}`
                 : format(targetTeam?.meanScore ?? meanScore)}</strong>
-            </div>` : grade ? nothing : html`<p>${run.complete ? this.t("none", "No legal room formation was found.") : phase}</p>`}
+            </div>` : !grade && run.complete ? html`<p>${this.t("none", "No legal room formation was found.")}</p>` : nothing}
           ${grade ? html`
             <dl class="spec-list spec-list--numeric">
               <dt>${this.t("gradeSearchSamples", "Search samples reaching {rank}", { rank: roomRankName(grade.minimumRank) })}</dt>
               <dd data-room-metric="grade-search">${gradeCount(searchGrade, result?.sampleCount || view.settings.sampling?.count)}</dd>
-              <dt>${this.t("gradeCheckSamples", "Independent samples reaching {rank}", { rank: roomRankName(grade.minimumRank) })}</dt>
-              <dd data-room-metric="grade-verification">${gradeCount(verification)}</dd>
+              ${checking ? html`
+                <dt>${this.t("verificationProgress", "Independent verification plays")}</dt>
+                <dd data-room-metric="grade-verification-progress">${format(checking.completed)} / ${format(checking.total)}</dd>
+              ` : html`
+                <dt>${this.t("gradeCheckSamples", "Independent samples reaching {rank}", { rank: roomRankName(grade.minimumRank) })}</dt>
+                <dd data-room-metric="grade-verification">${gradeCount(verification)}</dd>
+              `}
             </dl>` : nothing}
         </div>
         ${verifiedTarget && verificationTotal ? accordion({
@@ -1238,8 +1297,7 @@ class OnlineRoom extends LitElement {
             <dt>${this.t("mean", "Mean room score")}</dt>
             <dd data-room-metric="mean">${format(meanScore)}</dd>
           </dl>` : nothing}
-        ${!run.complete && run.work > 0 ? html`
-          <span class="muted">${this.t("workDone", "{count} work units saved", { count: format(run.work) })}</span>` : nothing}
+        ${this.resultProgress(view, run, kind)}
         ${myTeam && result?.teams && result.teams.length > 1 ? accordion({
           id: prefix + "other-teams",
           label: this.t("otherTeams", "Other seats"),
