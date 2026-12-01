@@ -2,7 +2,7 @@
 // Input: Room URL, this browser's seat token and the room service responses.
 // Output: Current room view including each seat’s submitted difficulty, the caller’s input and host checkpoints.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
-// Effects/Dependencies: Stores seat credentials locally; polls the service and cancels stale requests.
+// Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint } from "../../lib/team-builder/cooperative-room";
 
 export interface RoomView {
@@ -34,6 +34,7 @@ export const roomIdValid = (id: string) =>
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(id);
 const seatKey = (id: string) => "haneoka.gekiso-room.seat." + id;
 const lastKey = (server: string) => "haneoka.gekiso-room.last." + server;
+const pollIntervalMs = 1800;
 export function lastRoomId(server: string) {
   return localStorage.getItem(lastKey(server)) ?? "";
 }
@@ -165,7 +166,7 @@ export class RoomConnection {
       ["room_expired", "room_missing", "invalid_seat", "room_full"].includes(this.failure)
     )
       return;
-    this.timer = window.setTimeout(() => void this.sync(), this.offline ? 3500 : 1800);
+    this.timer = window.setTimeout(() => void this.sync(), this.offline ? 3500 : pollIntervalMs);
   }
   async sync() {
     if (!this.key || this.pending) return;
@@ -195,6 +196,47 @@ export class RoomConnection {
     const view = await this.request<RoomView>(path, method, body, signal);
     if (!signal.aborted) this.accept(view, seq);
     return view;
+  }
+  progressWriter(run: NonNullable<RoomView["run"]>, signal: AbortSignal, stopCalculation: () => void) {
+    let pending: RoomCheckpoint | undefined;
+    let writing: Promise<void> | undefined;
+    let failure: { error: unknown } | undefined;
+    let sentTeam = !!run.result?.teams;
+    let nextReport: number | undefined;
+
+    const send = (flush = false) => {
+      if (!pending || writing || failure || signal.aborted) return;
+      const firstTeam = !sentTeam && !!pending.result.teams;
+      const now = performance.now();
+      nextReport ??= now + pollIntervalMs;
+      if (!flush && !firstTeam && !pending.complete && now < nextReport) return;
+      const step = pending;
+      pending = undefined;
+      sentTeam ||= firstTeam;
+      nextReport = now + pollIntervalMs;
+      writing = this.mutate("/progress", "PUT", { revision: run.revision, runId: run.id, ...step }, signal)
+        .then(() => {}, (error: unknown) => {
+          failure = { error };
+          stopCalculation();
+        })
+        .finally(() => {
+          writing = undefined;
+          send();
+        });
+    };
+    return {
+      offer(step: RoomCheckpoint) {
+        pending = step;
+        send();
+      },
+      async flush() {
+        while (!signal.aborted && !failure && (writing || pending)) {
+          send(true);
+          await writing;
+        }
+        if (failure && !signal.aborted) throw failure.error;
+      },
+    };
   }
   submission(signal: AbortSignal) {
     return this.request<{ version: number; player: RoomPlayer | null }>("/submission", "GET", undefined, signal);
