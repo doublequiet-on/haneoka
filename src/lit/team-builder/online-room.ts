@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
-// Output: Invitation, same-room rounds and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence.
+// Output: Invitation, same-room rounds, search sampling and target seat, submitted seat status, host search, per-seat scores and rewards, activity grade settings and independent grade evidence.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
 // Effects/Dependencies: Explicit submission shares calculation input. Saving a recommendation uses the local submission account or a confirmed destination for an older room.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
@@ -39,7 +39,8 @@ type RoomGoal = Pick<RoomSettings, "objective" | "targetSeatId" | "gradeRequirem
 const eventObjectives = ["eventPoints", "eventBadges"] as const;
 const roomRanks = [2, 3, 4, 5, 6, 7];
 const roomRankName = (rank: number) => rank === 2 ? "D" : scoreRankName(rank);
-type NextRoundDraft = { song: SongRef; goal: RoomGoal; goalRevision: number; expanded: boolean };
+const defaultRoomSampling = { seed: 0, count: 8, skillOrders: "uniform" } as const;
+type NextRoundDraft = { song: SongRef; sampleCount: number; goal: RoomGoal; goalRevision: number; expanded: boolean };
 type RoomTeamSave = { view: RoomView; owner: string; formation: Formation; song: SongRef };
 type SubmittedInventory = Pick<RoomPlayer, "members" | "snaps" | "player">;
 const inventorySignature = ({ members, snaps, player }: SubmittedInventory) => JSON.stringify({
@@ -104,8 +105,8 @@ class OnlineRoom extends LitElement {
   private songId = 0;
   private objective: "meanScore" | "ssRate" = "meanScore";
   private eventGoal?: RoomGoal;
-  private sampleCount = 8;
-  private seed = 0;
+  private sampleCount: number = defaultRoomSampling.count;
+  private seed: number = defaultRoomSampling.seed;
   private busy = false;
   private copied = false;
   private showInvite = false;
@@ -345,7 +346,7 @@ class OnlineRoom extends LitElement {
       song,
       objective: this.eventGoal?.objective ?? this.eventDraft?.objective ?? this.objective,
       ...(this.eventDraft ? { event: this.eventDraft.event, gradeRequirement: this.eventGoal?.gradeRequirement } : {}),
-      sampling: { seed: this.seed, count: this.sampleCount, skillOrders: "uniform" },
+      sampling: { ...defaultRoomSampling, seed: this.seed, count: this.sampleCount },
     };
     this.navigate(id);
     await this.updateComplete;
@@ -593,6 +594,9 @@ class OnlineRoom extends LitElement {
       </label>
     `;
   }
+  private samplesField(name: string, count: number, onChange: (count: number) => void) {
+    return this.number(name, this.t("samples", "Samples"), count, 1, 4096, onChange);
+  }
   private form(action: () => unknown) {
     return (event: Event) => {
       event.preventDefault();
@@ -693,14 +697,15 @@ class OnlineRoom extends LitElement {
       </div>`;
   }
 
-  private async changeRoomSettings(view: RoomView, goal: RoomGoal, nextSong?: SongRef) {
+  private async changeRoomSettings(view: RoomView, goal: RoomGoal, next?: Pick<NextRoundDraft, "song" | "sampleCount">) {
     await this.action(async (signal) => {
-      const song = nextSong ?? view.settings.song;
+      const song = next?.song ?? view.settings.song;
       const settings: RoomSettings = {
         ...view.settings, song, objective: goal.objective, targetSeatId: goal.targetSeatId,
         gradeRequirement: goal.gradeRequirement,
       };
-      await this.room.mutate(nextSong ? "/next-round" : "/settings", "POST", {
+      if (next) settings.sampling = { ...(view.settings.sampling ?? defaultRoomSampling), count: next.sampleCount };
+      await this.room.mutate(next ? "/next-round" : "/settings", "POST", {
         revision: view.revision, settings, availableDifficulties: this.difficulties(song.songId),
         availableSkillRoleMissions: this.skillRoleMissions(song.songId),
       }, signal);
@@ -708,9 +713,10 @@ class OnlineRoom extends LitElement {
   }
 
   private nextRoundForm(view: RoomView) {
-    const { song, objective, targetSeatId, event, gradeRequirement } = view.settings;
+    const { song, objective, targetSeatId, event, gradeRequirement, sampling } = view.settings;
     const draft = this.nextRoundDraft ?? {
-      song, goal: { objective, targetSeatId, gradeRequirement }, goalRevision: view.revision, expanded: false,
+      song, sampleCount: sampling?.count ?? defaultRoomSampling.count,
+      goal: { objective, targetSeatId, gradeRequirement }, goalRevision: view.revision, expanded: false,
     };
     const charts = (event ? this.eventCharts() : this.roomCharts())
       .map(chart => chart.songId === song.songId ? song : chart);
@@ -727,7 +733,7 @@ class OnlineRoom extends LitElement {
       expanded: draft.expanded,
       onExpandedChange: expanded => edit({ expanded }),
       content: html`<form class="stack" @submit=${this.form(() => {
-        if (goal) return this.changeRoomSettings(view, goal, draft.song);
+        if (goal) return this.changeRoomSettings(view, goal, draft);
       })}>
         ${this.songField(charts, draft.song, !!event,
           selected => {
@@ -737,6 +743,7 @@ class OnlineRoom extends LitElement {
         ${event && goal
           ? this.eventGoalFields(goal, goal => edit({ goal, goalRevision: view.revision }), view.seats)
           : this.goalField(view, goal, goal => edit({ goal, goalRevision: view.revision }))}
+        ${this.samplesField("room-next-samples", draft.sampleCount, sampleCount => edit({ sampleCount }))}
         <button class="button button--filled button--full tb-run__button"
           data-room-action="next-round" type="submit" ?disabled=${disabling}
         >${this.t("openNextRound", "Open next round")}</button>
@@ -806,7 +813,7 @@ class OnlineRoom extends LitElement {
           onExpandedChange: (open) => { this.samplingOpen = open; this.requestUpdate(); },
           content: html`
             <fieldset class="tb-room-fields" ?disabled=${!this.samplingOpen}>
-              ${this.number("room-samples", this.t("samples", "Samples"), this.sampleCount, 1, 4096, (n) => {
+              ${this.samplesField("room-samples", this.sampleCount, (n) => {
                 this.sampleCount = n;
               })}
               ${this.number("room-seed", this.t("seed", "Random seed"), this.seed, 0, 4294967295, (n) => {
