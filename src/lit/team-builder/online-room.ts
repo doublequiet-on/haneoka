@@ -831,7 +831,7 @@ class OnlineRoom extends LitElement {
       ? stored === prefix + builder.checkpointOwner
       : team.members.every(id => box.members.has(id)) && team.snaps.every(id => id === null || box.snaps.has(id));
     if (view.settings.server !== builder.server || !matchingBox) {
-      snackbar(builder.common("tools.gachaHistory.cloudAccountMismatch", "Select the matching game account."), { error: true });
+      snackbar(builder.common("catalog.gachaHistory.cloudAccountMismatch", "Select the matching game account."), { error: true });
       return;
     }
     const leader = team.members.indexOf(team.leader);
