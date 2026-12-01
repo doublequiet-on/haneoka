@@ -1,5 +1,5 @@
 // L3 — GEB
-// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动条件、首选阵容的排除项和已保存的累计工作量。
+// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动条件、首选阵容的排除项、冻结的搜索策略和累计工作量。
 // Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索及独立复验的命中数与奖励、可续算的候选、组合和独立复验进度。
 // Pos: [Map](L2-2.md)，激奏联机房与 Rust 联合搜索的浏览器接口。
 // Effects/Dependencies: 读取固定版本资料和谱面，独占一个引擎 Worker，取消时释放。
@@ -9,7 +9,7 @@ import { fetchTeamBuilderData } from "./data/fetch";
 import type { ConstraintInput, SongRef, TeamSpec } from "./engine/api";
 import type { MemberInput, PlayerInput, SnapInput, UnknownPolicy } from "./engine/box";
 import { EngineClient } from "./engine/client";
-import type { RoomEvent, RoomRewardObjective, RoomSettings } from "./room-settings";
+import type { RoomEvent, RoomRewardObjective, RoomSearchStrategy, RoomSettings } from "./room-settings";
 import { readSkillRoleLimits } from "./skill-roles";
 import { engineInputs, type BoxView, type OwnedMember, type OwnedSnap } from "./sync/box-view";
 
@@ -39,6 +39,7 @@ export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "event" 
   players: RoomPlayer[];
   targetPlayerIndex?: number;
   excludeFormation?: TeamSpec[];
+  searchStrategy?: RoomSearchStrategy;
 };
 type Phase = "inventory" | "bounds" | "search" | "complete";
 
@@ -54,6 +55,7 @@ const VERIFICATION_SAMPLE_COUNT = 64;
 export interface RoomSearchSlice extends RoomSearchCounts {
   release: string;
   searchId: number;
+  searchStrategy?: RoomSearchStrategy;
   stepWork: number;
   complete: boolean;
   phase: Phase;
@@ -198,7 +200,8 @@ function exclusionFor(players: RoomPlayer[], teams: RoomResultTeam[]): TeamSpec[
 
 /** A new browser session reconstructs the native cursor from the same seat order and seed up to the saved unit count. */
 export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettings, players: RoomPlayer[], resumeWork: number,
-  signal: AbortSignal, targetPlayerIndex?: number, excludedTeams?: RoomResultTeam[]): AsyncGenerator<RoomCheckpoint> {
+  signal: AbortSignal, targetPlayerIndex?: number, excludedTeams?: RoomResultTeam[],
+  searchStrategy?: RoomSearchStrategy): AsyncGenerator<RoomCheckpoint> {
   throwIfAborted(signal);
   if (!Number.isSafeInteger(resumeWork) || resumeWork < 0) throw new Error("invalid-room-checkpoint");
   const pinned = await roomData(data, settings, signal);
@@ -214,10 +217,11 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
     let work = 0;
     let selected: RoomResult | undefined;
     const search = excludedTeams ? { ...request, excludeFormation: exclusionFor(players, excludedTeams) } : request;
-    let slice = await engine.roomSearchStart(search, 0, 0);
+    let slice = await engine.roomSearchStart(searchStrategy ? { ...search, searchStrategy } : search, 0, 0);
     while (true) {
       throwIfAborted(signal);
       if (slice.release !== settings.releaseId) throw new Error("room-release-mismatch");
+      if (slice.searchStrategy !== (selected ? undefined : searchStrategy)) throw new Error("room-search-strategy-mismatch");
       work += slice.stepWork;
       if (!Number.isSafeInteger(work)) throw new Error("invalid-room-checkpoint");
       const startVerification = !selected && slice.complete && !!gradeRequirement && !!slice.teams;

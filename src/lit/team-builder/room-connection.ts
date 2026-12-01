@@ -1,12 +1,13 @@
 // L3 — GEB
 // Input: Room URL, this browser's seat token and the room service responses.
-// Output: Current round, seat readiness, the caller’s input, frozen solver inputs and both room checkpoint streams.
+// Output: Current round, seat readiness, the caller’s input, frozen solver inputs and strategy, and both room checkpoint streams.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
 // Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint } from "../../lib/team-builder/cooperative-room";
+import { roomSearchStrategyHeader, type RoomSearchStrategy } from "../../lib/team-builder/room-settings";
 
 export type RoomRunProgress = Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null };
-type RoomRun = RoomRunProgress & { id: string; revision: number; alternate?: RoomRunProgress };
+type RoomRun = RoomRunProgress & { id: string; revision: number; searchStrategy?: RoomSearchStrategy; alternate?: RoomRunProgress };
 
 function olderCheckpoint(previous?: RoomRunProgress | null, incoming?: RoomRunProgress | null) {
   return previous && (!incoming || incoming.work < previous.work ||
@@ -22,6 +23,7 @@ export interface RoomView {
   revision: number;
   round: number;
   seats: { id: number; ready: boolean; version: number; difficulty?: number | null }[];
+  newRunSearchStrategy?: RoomSearchStrategy;
   run: RoomRun | null;
   expiresAt: number;
 }
@@ -124,7 +126,8 @@ export class RoomConnection {
     await this.sync();
   }
 
-  async request<T>(path: string, method = "GET", body?: unknown, signal = this.signal): Promise<T> {
+  async request<T>(path: string, method = "GET", body?: unknown, signal = this.signal,
+    searchStrategy?: RoomSearchStrategy): Promise<T> {
     if (!this.key) throw new RoomRequestError("invalid_seat", "Missing seat");
     const res = await fetch("/api/gekiso-rooms/" + this.id + path, {
       method,
@@ -134,6 +137,7 @@ export class RoomConnection {
       headers: {
         Authorization: "Bearer " + this.key.token,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(searchStrategy ? { [roomSearchStrategyHeader]: searchStrategy } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
@@ -222,7 +226,9 @@ export class RoomConnection {
       pending = undefined;
       sentTeam ||= firstTeam;
       nextReport = now + pollIntervalMs;
-      writing = this.mutate(alternate ? "/alternate-progress" : "/progress", "PUT", { revision: run.revision, runId: run.id, ...step }, signal)
+      writing = this.mutate(alternate ? "/alternate-progress" : "/progress", "PUT", {
+        revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy, ...step,
+      }, signal)
         .then(() => {}, (error: unknown) => {
           failure = { error };
           stopCalculation();
@@ -249,12 +255,14 @@ export class RoomConnection {
   submission(signal: AbortSignal) {
     return this.request<{ version: number; player: RoomPlayer | null }>("/submission", "GET", undefined, signal);
   }
-  inputs(signal: AbortSignal) {
-    return this.request<{ revision: number; runId: string; players: RoomPlayer[]; targetPlayerIndex?: number }>(
+  inputs(signal: AbortSignal, searchStrategy?: RoomSearchStrategy) {
+    return this.request<{ revision: number; runId: string; players: RoomPlayer[]; targetPlayerIndex?: number;
+      searchStrategy?: RoomSearchStrategy }>(
       "/inputs",
       "GET",
       undefined,
       signal,
+      searchStrategy,
     );
   }
 }

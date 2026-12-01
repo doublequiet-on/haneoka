@@ -503,15 +503,18 @@ class OnlineRoom extends LitElement {
     await this.action(async (scope) => {
       let active = view;
       if (alternate && !view.run!.alternate) {
-        active = await this.room.mutate("/alternate-start", "POST", { revision: view.revision, runId: view.run!.id }, scope);
+        const { id: runId, searchStrategy } = view.run!;
+        active = await this.room.mutate("/alternate-start", "POST", { revision: view.revision, runId, searchStrategy }, scope);
       } else if (!view.run) {
-        active = await this.room.mutate("/start", "POST", { revision: view.revision, runId: crypto.randomUUID() }, scope);
+        active = await this.room.mutate("/start", "POST", {
+          revision: view.revision, runId: crypto.randomUUID(), searchStrategy: view.newRunSearchStrategy,
+        }, scope);
       }
       const run = active.run;
       const checkpoint = alternate ? run?.alternate : run;
       if (scope.aborted || !run || !checkpoint || checkpoint.complete) return;
       const { work } = checkpoint;
-      const { id, revision } = run,
+      const { id, revision, searchStrategy } = run,
         controller = new AbortController(),
         { signal } = controller;
       const calculation = new RequestScope();
@@ -524,12 +527,14 @@ class OnlineRoom extends LitElement {
       const progress = this.room.progressWriter(run, signal, pause, alternate);
       try {
         try {
-          const { players, runId, revision: inputRevision, targetPlayerIndex } = await this.room.inputs(workerSignal);
-          if (runId !== id || inputRevision !== revision) throw new RoomRequestError("stale_run", "Changed room");
+          const { players, runId, revision: inputRevision, targetPlayerIndex, searchStrategy: inputStrategy } =
+            await this.room.inputs(workerSignal, searchStrategy);
+          if (runId !== id || inputRevision !== revision || inputStrategy !== searchStrategy)
+            throw new RoomRequestError("stale_run", "Changed room");
           const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
           const excluded = alternate ? run.result!.teams! : undefined;
           for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work,
-            workerSignal, targetPlayerIndex, excluded)) {
+            workerSignal, targetPlayerIndex, excluded, searchStrategy)) {
             if (workerSignal.aborted) break;
             progress.offer(step);
           }

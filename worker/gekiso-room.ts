@@ -1,11 +1,12 @@
 // L3 — GEB
 // Input: Same-origin /api/gekiso-rooms/:id requests with a per-seat bearer secret.
-// Output: Current round, seats, submissions, primary and alternate activity results, and host inputs in occupied-seat order.
+// Output: Current round, seats, submissions, primary and alternate results, and host inputs and strategy bound to a run.
 // Pos: [Map](L2.md); one SQLite Durable Object owns each room and expires it after 24 idle hours.
 // Effects/Dependencies: Reads bounded JSON bodies, persists seats and results in Durable Object storage, and schedules expiry.
 import { DurableObject } from "cloudflare:workers";
 import { readTeamBody, teamSameOrigin } from "./team-inventory";
-import type { RoomSettings } from "../src/lib/team-builder/room-settings";
+import { rewardRoomSearchStrategy, roomSearchStrategyHeader, type RoomSearchStrategy,
+  type RoomSettings } from "../src/lib/team-builder/room-settings";
 import {
   sameRoomFormation, validRoomDifficulties, validRoomMissions, validRoomPlayer, validRoomResult, validRoomSettings,
   type RoomResultPayload,
@@ -58,6 +59,9 @@ export async function handleGekisoRoom(request: Request, env: Env): Promise<Resp
     const decoded = await readTeamBody(request);
     if (!decoded.ok) return decoded.response;
     body = decoded.body;
+  } else if (target.action === "inputs") {
+    const searchStrategy = request.headers.get(roomSearchStrategyHeader);
+    if (searchStrategy !== null) body.searchStrategy = searchStrategy;
   }
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
   const digest = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -73,6 +77,7 @@ type RoomRow = RunRow & {
   expires: number;
   closed: number;
   run: string | null;
+  search_strategy: RoomSearchStrategy | null;
   alternate_run: string | null;
   alternate_work: number;
   alternate_complete: number;
@@ -85,6 +90,7 @@ const only = (body: Body, ...keys: string[]) =>
 
 const advancesRun = (current: RunRow, work: number, complete: boolean) =>
   !current.complete && (work > current.work || (work === current.work && (complete || current.result === null)));
+const supportsRewardStrategy = ({ objective }: RoomSettings) => objective === "eventPoints" || objective === "eventBadges";
 
 export class GekisoRoom extends DurableObject<Env> {
   private get sql() {
@@ -99,7 +105,7 @@ export class GekisoRoom extends DurableObject<Env> {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS room (
       id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
       expires INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
-      run TEXT, work INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, result TEXT)`);
+      run TEXT, work INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, result TEXT, search_strategy TEXT)`);
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS seats (id INTEGER PRIMARY KEY, digest TEXT UNIQUE NOT NULL, version INTEGER NOT NULL DEFAULT 0, player TEXT, needs_confirmation INTEGER NOT NULL DEFAULT 0, uses_room_boost INTEGER NOT NULL DEFAULT 0)",
     );
@@ -107,6 +113,9 @@ export class GekisoRoom extends DurableObject<Env> {
     this.sql.exec("CREATE TABLE IF NOT EXISTS round_config (id INTEGER PRIMARY KEY CHECK(id=1), number INTEGER NOT NULL, difficulties TEXT NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS alternate_run (
       run TEXT PRIMARY KEY, work INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, result TEXT)`);
+    if (!this.sql.exec("SELECT 1 FROM pragma_table_info('room') WHERE name='search_strategy'").toArray().length) {
+      this.sql.exec("ALTER TABLE room ADD COLUMN search_strategy TEXT");
+    }
     if (!this.sql.exec("SELECT 1 FROM pragma_table_info('seats') WHERE name='needs_confirmation'").toArray().length) {
       this.sql.exec("ALTER TABLE seats ADD COLUMN needs_confirmation INTEGER NOT NULL DEFAULT 0");
       this.sql.exec("DROP INDEX IF EXISTS seats_status");
@@ -140,7 +149,7 @@ export class GekisoRoom extends DurableObject<Env> {
   }
   private invalidate() {
     this.sql.exec("DELETE FROM alternate_run");
-    this.sql.exec("UPDATE room SET revision=revision+1, run=NULL, work=0, complete=0, result=NULL");
+    this.sql.exec("UPDATE room SET revision=revision+1, run=NULL, work=0, complete=0, result=NULL, search_strategy=NULL");
   }
   private clear() {
     this.sql.exec("DELETE FROM room");
@@ -151,14 +160,17 @@ export class GekisoRoom extends DurableObject<Env> {
   }
   private view(roomId: string, seatId: number) {
     const row = this.room()!;
+    const settings: RoomSettings = JSON.parse(row.settings);
+    const newRunSearchStrategy = supportsRewardStrategy(settings) ? rewardRoomSearchStrategy : undefined;
     return json({
       roomId,
-      settings: JSON.parse(row.settings),
+      settings,
       seatId,
       host: seatId === 1,
       revision: row.revision,
       round: row.round,
       seats: this.seats().map(({ id, version, difficulty, ready }) => ({ id, version, difficulty, ready: !!ready })),
+      newRunSearchStrategy,
       run: row.run
         ? {
             id: row.run,
@@ -166,6 +178,7 @@ export class GekisoRoom extends DurableObject<Env> {
             work: row.work,
             complete: !!row.complete,
             result: row.result ? JSON.parse(row.result) : null,
+            searchStrategy: row.search_strategy ?? undefined,
             ...(row.alternate_run !== null ? { alternate: {
               work: row.alternate_work,
               complete: !!row.alternate_complete,
@@ -312,26 +325,31 @@ export class GekisoRoom extends DurableObject<Env> {
     if (action === "start" || action === "progress" || action === "inputs" ||
         action === "alternate-start" || action === "alternate-progress") {
       if (seat.id !== 1) return fail(403, "host_required", "Only the host can compute for the room");
+      const searchStrategy = room.search_strategy ?? undefined;
       if (action === "inputs") {
-        if (!room.run) return staleRun();
+        if (!room.run || body.searchStrategy !== searchStrategy) return staleRun();
         const rows = this.sql.exec<{ id: number; player: string }>("SELECT id, player FROM seats ORDER BY id").toArray();
-        return json({ revision: room.revision, runId: room.run, players: rows.map(s => JSON.parse(s.player)),
+        return json({ revision: room.revision, runId: room.run, searchStrategy, players: rows.map(s => JSON.parse(s.player)),
           ...(typeof settings.targetSeatId === "number" ? { targetPlayerIndex: rows.findIndex(s => s.id === settings.targetSeatId) } : {}) });
       }
       if (body.revision !== room.revision) return staleRun();
       if (typeof body.runId !== "string" || !UUID.test(body.runId)) return invalid();
+      const requestedStrategy = body.searchStrategy;
+      if (requestedStrategy !== undefined && requestedStrategy !== rewardRoomSearchStrategy) return invalid();
+      const runKeys = requestedStrategy === undefined ? ["revision", "runId"] : ["revision", "runId", "searchStrategy"];
       const seats = this.seats();
       if (action === "start") {
-        if (!only(body, "revision", "runId")) return invalid();
+        if (!only(body, ...runKeys) || requestedStrategy && !supportsRewardStrategy(settings)) return invalid();
         if (settings.targetSeatId === null)
           return fail(409, "reward_target_required", "Choose a reward target before starting");
         if (seats.length < 2 || seats.some((s) => !s.ready))
           return fail(409, "seats_not_ready", "At least two submitted seats are required");
-        if (!room.run) this.sql.exec("UPDATE room SET run=?", body.runId);
+        if (!room.run) this.sql.exec("UPDATE room SET run=?, search_strategy=?", body.runId, requestedStrategy ?? null);
+        else if (body.runId === room.run && requestedStrategy !== searchStrategy) return staleRun();
       } else {
-        if (body.runId !== room.run) return staleRun();
+        if (body.runId !== room.run || requestedStrategy !== searchStrategy) return staleRun();
         if (action === "alternate-start") {
-          if (!only(body, "revision", "runId")) return invalid();
+          if (!only(body, ...runKeys)) return invalid();
           const primary: RoomResultPayload | null = room.result && room.complete ? JSON.parse(room.result) : null;
           const verification = primary?.gradeEvidence?.verification;
           const requirement = settings.gradeRequirement;
@@ -344,7 +362,7 @@ export class GekisoRoom extends DurableObject<Env> {
         const alternate = action === "alternate-progress";
         if (alternate && room.alternate_run === null) return alternateUnavailable();
         if (
-          !only(body, "revision", "runId", "work", "complete", "result") ||
+          !only(body, ...runKeys, "work", "complete", "result") ||
           typeof body.work !== "number" ||
           !Number.isSafeInteger(body.work) ||
           body.work < 0 ||

@@ -1,8 +1,12 @@
 // L3 — GEB
 // Input: Fixed catalogue identity, chart and objective selected by the room host.
-// Output: Settings shared by the browser and the room service.
+// Output: Settings and run strategy identifiers shared by the browser and the room service.
 // Pos: [Map](L2-2.md); a target seat is a room ID, independent of solver input order.
-// Effects/Dependencies: Type declarations only.
+// Effects/Dependencies: No dependencies or side effects.
+export const rewardRoomSearchStrategy = "rewardProbesV1";
+export const roomSearchStrategyHeader = "X-Haneoka-Room-Search-Strategy";
+export type RoomSearchStrategy = typeof rewardRoomSearchStrategy;
+
 export type RoomRewardObjective = "eventPoints" | "eventBadges";
 export type RoomGradeRequirement = { minimumRank: number; minimumRatePercent: number };
 export type RoomEvent = { eventId: number; boost: number };
