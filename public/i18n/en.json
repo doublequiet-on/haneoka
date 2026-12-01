@@ -2279,6 +2279,8 @@
       "gradeChecking": "Verifying selected teams",
       "gradeCheckPassed": "Independent check passed",
       "gradeCheckFailed": "Independent check below target",
+      "checkCurrent": "Verify current teams",
+      "currentCheckPending": "Verification pending",
       "primaryFormation": "First choice",
       "alternateFormation": "Alternative",
       "findAlternate": "Find an alternative",

@@ -2279,6 +2279,8 @@
       "gradeChecking": "正在複驗入選隊伍",
       "gradeCheckPassed": "獨立複驗達標",
       "gradeCheckFailed": "獨立複驗未達標",
+      "checkCurrent": "複驗目前隊伍",
+      "currentCheckPending": "複驗待完成",
       "primaryFormation": "首選編組",
       "alternateFormation": "備選編組",
       "findAlternate": "尋找備選",

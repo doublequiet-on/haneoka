@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动条件、首选阵容的排除项、冻结的搜索策略和累计工作量。
-// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、搜索及独立复验的命中数与奖励、可续算的候选、组合和独立复验进度。
+// Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、可续算的搜索进度及固定队伍独立复验。
 // Pos: [Map](L2-2.md)，激奏联机房与 Rust 联合搜索的浏览器接口。
 // Effects/Dependencies: 读取固定版本资料和谱面，独占一个引擎 Worker，取消时释放。
 import { throwIfAborted } from "../request-scope";
@@ -9,7 +9,7 @@ import { fetchTeamBuilderData } from "./data/fetch";
 import type { ConstraintInput, SongRef, TeamSpec } from "./engine/api";
 import type { MemberInput, PlayerInput, SnapInput, UnknownPolicy } from "./engine/box";
 import { EngineClient } from "./engine/client";
-import type { RoomEvent, RoomRewardObjective, RoomSearchStrategy, RoomSettings } from "./room-settings";
+import { roomVerificationSampleCount, type RoomEvent, type RoomRewardObjective, type RoomSearchStrategy, type RoomSettings } from "./room-settings";
 import { readSkillRoleLimits } from "./skill-roles";
 import { engineInputs, type BoxView, type OwnedMember, type OwnedSnap } from "./sync/box-view";
 
@@ -51,7 +51,6 @@ type RoomSearchCounts = {
   pruned?: RoomCombinationCount;
 };
 export type RoomVerificationSamples = { completed: number; total: number };
-const VERIFICATION_SAMPLE_COUNT = 64;
 export interface RoomSearchSlice extends RoomSearchCounts {
   release: string;
   searchId: number;
@@ -151,6 +150,19 @@ async function roomData(data: TeamBuilderData, settings: RoomSettings, signal: A
   return pinned;
 }
 
+async function openRoomEngine(data: TeamBuilderData, settings: RoomSettings, signal: AbortSignal) {
+  throwIfAborted(signal);
+  const pinned = await roomData(data, settings, signal);
+  throwIfAborted(signal);
+  const engine = new EngineClient(pinned, undefined, { maxWorkers: 1 });
+  const dispose = () => engine.dispose();
+  signal.addEventListener("abort", dispose, { once: true });
+  return { engine, close: () => {
+    signal.removeEventListener("abort", dispose);
+    dispose();
+  } };
+}
+
 function roomResult(slice: RoomSearchSlice, cards: { members: Map<string, number>; snaps: Map<string, number>; boost?: number }[]): RoomResult {
   const { phase, evaluated, candidateCounts, totalCombinations, pruned, upperBound, statistics } = slice;
   const id = (keys: Map<string, number>, key: string) => {
@@ -180,7 +192,7 @@ function gradeSample(result: NonNullable<RoomSearchSlice["gradeResult"]>): RoomG
   return result.hits === null ? null : { hits: result.hits, total: result.sampleCount };
 }
 
-function exclusionFor(players: RoomPlayer[], teams: RoomResultTeam[]): TeamSpec[] {
+function roomTeamSpecs(players: RoomPlayer[], teams: RoomResultTeam[]): TeamSpec[] {
   function keys(cards: readonly { cardId: number; key: string }[]) {
     const byId = new Map(cards.map(card => [card.cardId, card.key]));
     if (byId.size !== cards.length) throw new Error("room-ambiguous-card-identity");
@@ -198,25 +210,63 @@ function exclusionFor(players: RoomPlayer[], teams: RoomResultTeam[]): TeamSpec[
   });
 }
 
+function roomSearchInput(settings: RoomSettings, players: RoomPlayer[], targetPlayerIndex?: number): RoomSearchInput {
+  const { song, objective, sampling, event, gradeRequirement } = settings;
+  return { song, objective, sampling, event, gradeRequirement, targetPlayerIndex, players };
+}
+
+function lockedRoomVerification(input: RoomSearchInput, teams: TeamSpec[]): RoomSearchInput {
+  return {
+    ...input,
+    sampling: {
+      seed: input.sampling?.seed ?? 0, count: roomVerificationSampleCount,
+      skillOrders: input.sampling?.skillOrders ?? "uniform", stream: "validation",
+    },
+    players: input.players.map((player, index) => ({ ...player, lockedTeam: teams[index]! })),
+  };
+}
+
+function roomVerificationResult(slice: RoomSearchSlice, boosts: (number | undefined)[]): RoomGradeVerification & { rewards: RoomReward[] } {
+  const grade = slice.gradeResult && gradeSample(slice.gradeResult);
+  if (!grade || !slice.teams) throw new Error("room-grade-verification-missing");
+  return {
+    ...grade, rateWilson95: slice.gradeResult!.rateWilson95,
+    rewards: slice.teams.map(({ reward }, index) => ({ ...reward!, boost: boosts[index]! })),
+  };
+}
+
+export async function verifyRoomTeams(data: TeamBuilderData, settings: RoomSettings, players: RoomPlayer[], teams: RoomResultTeam[],
+  signal: AbortSignal, targetPlayerIndex?: number) {
+  const request = lockedRoomVerification(roomSearchInput(settings, players, targetPlayerIndex), roomTeamSpecs(players, teams));
+  const { engine, close } = await openRoomEngine(data, settings, signal);
+  try {
+    let slice = await engine.roomSearchStart(request, 0, 0);
+    while (true) {
+      throwIfAborted(signal);
+      if (slice.release !== settings.releaseId) throw new Error("room-release-mismatch");
+      if (slice.complete) return roomVerificationResult(slice, players.map(player => player.boost ?? settings.event?.boost));
+      slice = await engine.roomSearchStep(slice.searchId, 16384, 160);
+      if (slice.stepWork === 0 && !slice.complete) throw new Error("room-search-stalled");
+    }
+  } finally {
+    close();
+  }
+}
+
 /** A new browser session reconstructs the native cursor from the same seat order and seed up to the saved unit count. */
 export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettings, players: RoomPlayer[], resumeWork: number,
   signal: AbortSignal, targetPlayerIndex?: number, excludedTeams?: RoomResultTeam[],
   searchStrategy?: RoomSearchStrategy): AsyncGenerator<RoomCheckpoint> {
-  throwIfAborted(signal);
   if (!Number.isSafeInteger(resumeWork) || resumeWork < 0) throw new Error("invalid-room-checkpoint");
-  const pinned = await roomData(data, settings, signal);
-  throwIfAborted(signal);
   const cards = players.map(player => ({ boost: player.boost ?? settings.event?.boost, members: new Map(player.members.map(card => [card.key, card.cardId])),
     snaps: new Map(player.snaps.map(card => [card.key, card.cardId])) }));
-  const engine = new EngineClient(pinned, undefined, { maxWorkers: 1 });
-  const dispose = () => engine.dispose();
-  signal.addEventListener("abort", dispose, { once: true });
+  const { engine, close } = await openRoomEngine(data, settings, signal);
   try {
-    const { song, objective, sampling, event, gradeRequirement } = settings;
-    const request: RoomSearchInput = { song, objective, sampling, event, gradeRequirement, targetPlayerIndex, players };
+    const { gradeRequirement } = settings;
+    const request = roomSearchInput(settings, players, targetPlayerIndex);
     let work = 0;
     let selected: RoomResult | undefined;
-    const search = excludedTeams ? { ...request, excludeFormation: exclusionFor(players, excludedTeams) } : request;
+    const search = excludedTeams ? { ...request, excludeFormation: roomTeamSpecs(players, excludedTeams) } : request;
     let slice = await engine.roomSearchStart(searchStrategy ? { ...search, searchStrategy } : search, 0, 0);
     while (true) {
       throwIfAborted(signal);
@@ -227,15 +277,7 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
       const startVerification = !selected && slice.complete && !!gradeRequirement && !!slice.teams;
       let result: RoomResult;
       if (selected) {
-        let verification: RoomGradeVerification | null = null;
-        if (slice.complete) {
-          const grade = slice.gradeResult && gradeSample(slice.gradeResult);
-          if (!grade || !slice.teams) throw new Error("room-grade-verification-missing");
-          const { rateWilson95 } = slice.gradeResult!;
-          verification = { ...grade, rateWilson95, rewards: slice.teams.map(({ reward }, index) => ({
-            ...reward!, boost: cards[index]!.boost!,
-          })) };
-        }
+        const verification = slice.complete ? roomVerificationResult(slice, cards.map(card => card.boost)) : null;
         const { sampleCount: total, completedForCurrentCombination } = slice.sampleProgress;
         result = {
           ...selected,
@@ -247,7 +289,7 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
         result = roomResult(slice, cards);
         if (startVerification) {
           result.phase = "verification";
-          result.verificationSamples = { completed: 0, total: VERIFICATION_SAMPLE_COUNT };
+          result.verificationSamples = { completed: 0, total: roomVerificationSampleCount };
         }
       }
       const complete = slice.complete && !startVerification;
@@ -257,14 +299,7 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
       throwIfAborted(signal);
       if (startVerification) {
         selected = result;
-        slice = await engine.roomSearchStart({
-          ...request,
-          sampling: {
-            seed: sampling?.seed ?? 0, count: VERIFICATION_SAMPLE_COUNT,
-            skillOrders: sampling?.skillOrders ?? "uniform", stream: "validation",
-          },
-          players: players.map((player, index) => ({ ...player, lockedTeam: slice.teams![index]!.team })),
-        }, 0, 0);
+        slice = await engine.roomSearchStart(lockedRoomVerification(request, slice.teams!.map(({ team }) => team)), 0, 0);
       } else {
         const budget = work < resumeWork ? Math.min(16384, resumeWork - work) : 16384;
         slice = await engine.roomSearchStep(slice.searchId, budget, 160);
@@ -272,7 +307,6 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
       }
     }
   } finally {
-    signal.removeEventListener("abort", dispose);
-    dispose();
+    close();
   }
 }

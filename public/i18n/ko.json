@@ -2279,6 +2279,8 @@
       "gradeChecking": "선택된 편성 검증 중",
       "gradeCheckPassed": "독립 검증에서 목표 달성",
       "gradeCheckFailed": "독립 검증에서 목표 미달",
+      "checkCurrent": "현재 편성 검증",
+      "currentCheckPending": "검증 결과 대기",
       "primaryFormation": "첫 추천 편성",
       "alternateFormation": "대안 편성",
       "findAlternate": "대안 편성 찾기",

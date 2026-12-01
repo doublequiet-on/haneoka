@@ -1,18 +1,48 @@
 // L3 — GEB
 // Input: Room URL, this browser's seat token and the room service responses.
-// Output: Current round, seat readiness, the caller’s input, frozen solver inputs and strategy, and both room checkpoint streams.
+// Output: Current round, seat readiness, frozen solver inputs and strategy, and both search and manual verification streams.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
 // Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
-import type { RoomSettings, RoomPlayer, RoomCheckpoint } from "../../lib/team-builder/cooperative-room";
+import type { RoomSettings, RoomPlayer, RoomCheckpoint, RoomGradeSample, RoomGradeVerification, RoomReward } from "../../lib/team-builder/cooperative-room";
 import { roomSearchStrategyHeader, type RoomSearchStrategy } from "../../lib/team-builder/room-settings";
 
-export type RoomRunProgress = Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null };
+export type RoomSearchKind = "primary" | "alternate";
+export type CurrentRoomCheck = {
+  id: string;
+  work: number;
+  search: RoomGradeSample;
+  searchRewards: RoomReward[];
+  verification: (RoomGradeVerification & { rewards: RoomReward[] }) | null;
+};
+export type RoomRunProgress = Omit<RoomCheckpoint, "result"> & {
+  result: RoomCheckpoint["result"] | null;
+  searchControl?: { epoch: number; state: "paused" | "active" };
+  currentCheck?: CurrentRoomCheck;
+};
 type RoomRun = RoomRunProgress & { id: string; revision: number; searchStrategy?: RoomSearchStrategy; alternate?: RoomRunProgress };
 
+export function roomCheckpoint(run: RoomView["run"] | undefined, kind: RoomSearchKind): RoomRunProgress | null | undefined {
+  return kind === "alternate" ? run?.alternate : run;
+}
+
+export function roomSearchStamp(run: RoomRun, kind: RoomSearchKind) {
+  return {
+    revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy,
+    kind, searchEpoch: roomCheckpoint(run, kind)?.searchControl?.epoch,
+  };
+}
+
 function olderCheckpoint(previous?: RoomRunProgress | null, incoming?: RoomRunProgress | null) {
-  return previous && (!incoming || incoming.work < previous.work ||
-    previous.complete && !incoming.complete ||
-    incoming.work === previous.work && previous.result !== null && incoming.result === null);
+  if (!previous) return false;
+  if (!incoming || incoming.work < previous.work || previous.complete && !incoming.complete) return true;
+  const oldEpoch = previous.searchControl?.epoch ?? 0, newEpoch = incoming.searchControl?.epoch ?? 0;
+  if (oldEpoch > newEpoch) return true;
+  if (incoming.work !== previous.work) return false;
+  if (previous.result !== null && incoming.result === null) return true;
+  const check = previous.currentCheck;
+  return oldEpoch === newEpoch && !incoming.complete && !!check &&
+    (!incoming.currentCheck || incoming.currentCheck.work < check.work ||
+      check.id === incoming.currentCheck.id && !!check.verification && !incoming.currentCheck.verification);
 }
 
 export interface RoomView {
@@ -213,7 +243,9 @@ export class RoomConnection {
     let pending: RoomCheckpoint | undefined;
     let writing: Promise<void> | undefined;
     let failure: { error: unknown } | undefined;
-    let sentTeam = !!(alternate ? run.alternate : run)?.result?.teams;
+    const checkpoint = roomCheckpoint(run, alternate ? "alternate" : "primary");
+    const searchEpoch = checkpoint?.searchControl?.epoch;
+    let sentTeam = !!checkpoint?.result?.teams;
     let nextReport: number | undefined;
 
     const send = (flush = false) => {
@@ -227,7 +259,7 @@ export class RoomConnection {
       sentTeam ||= firstTeam;
       nextReport = now + pollIntervalMs;
       writing = this.mutate(alternate ? "/alternate-progress" : "/progress", "PUT", {
-        revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy, ...step,
+        revision: run.revision, runId: run.id, searchStrategy: run.searchStrategy, searchEpoch, ...step,
       }, signal)
         .then(() => {}, (error: unknown) => {
           failure = { error };

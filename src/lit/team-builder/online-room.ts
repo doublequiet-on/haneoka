@@ -29,11 +29,11 @@ import { availableOnServer, type Formation } from "../../lib/team-builder/song-c
 import { engineInputs, type BoxView } from "../../lib/team-builder/sync/box-view";
 import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomCombinationCount, type RoomGradeRequirement, type RoomGradeSample, type RoomPlayer, type RoomResult, type RoomReward, type RoomSettings } from "../../lib/team-builder/cooperative-room";
 import type { TeamBuilder } from "../team-builder";
-import { RoomConnection, RoomRequestError, lastRoomId, roomIdValid, type RoomRunProgress, type RoomView } from "./room-connection";
+import { RoomConnection, RoomRequestError, lastRoomId, roomIdValid, roomCheckpoint, roomSearchStamp,
+  type RoomRunProgress, type RoomSearchKind, type RoomView } from "./room-connection";
 import { toolLayout } from "./tool-layout";
 
 import { separator } from "../../lib/natural-text";
-type RoomSearchKind = "primary" | "alternate";
 const belowGrade = (sample: RoomGradeSample, requirement: RoomGradeRequirement) =>
   sample.hits * 100 < sample.total * requirement.minimumRatePercent;
 type SeatStatus = "waiting" | "checking" | "pending" | "ready";
@@ -97,9 +97,17 @@ class OnlineRoom extends LitElement {
       this.searchProgressOpen.clear();
       this.confirmSave = undefined;
     }
-    if (this.search && (run?.id !== this.search.id || run.revision !== this.search.revision ||
-      (this.search.kind === "alternate" ? run.alternate?.complete : run.complete)))
-      this.search.controller.abort();
+    if (this.search) {
+      const checkpoint = roomCheckpoint(run, this.search.kind);
+      if (run?.id !== this.search.id || run.revision !== this.search.revision ||
+        !checkpoint || checkpoint.complete || checkpoint.searchControl?.epoch !== this.search.epoch)
+        this.search.controller.abort();
+    }
+    if (this.checking) {
+      const checkpoint = roomCheckpoint(run, this.checking.kind);
+      if (checkpoint?.searchControl?.state !== "paused" || checkpoint.currentCheck?.id !== this.checking.id ||
+        checkpoint.currentCheck.verification) this.checking.controller.abort();
+    }
     this.requestUpdate();
   });
   private round?: number;
@@ -125,7 +133,8 @@ class OnlineRoom extends LitElement {
   private confirmLeave = false;
   private confirmSave?: { save: RoomTeamSave; accountName: string };
   private workspace?: HTMLElement;
-  private search?: { kind: RoomSearchKind; id: string; revision: number; controller: AbortController; pause: () => void };
+  private search?: { kind: RoomSearchKind; id: string; revision: number; epoch?: number; controller: AbortController; pause: () => void };
+  private checking?: { kind: RoomSearchKind; id: string; controller: AbortController };
   private songs?: { owner: TeamBuilder["publicData"]; catalog: TeamBuilder["catalog"]; charts: SongRef[] };
 
   createRenderRoot() {
@@ -497,6 +506,12 @@ class OnlineRoom extends LitElement {
     return !!(requirement && original?.teams && verification && belowGrade(verification, requirement));
   }
 
+  private hasCheckableTeam(view: RoomView, checkpoint?: RoomRunProgress | null) {
+    const result = checkpoint?.result;
+    return !!(view.settings.gradeRequirement && !checkpoint?.complete && result?.teams && result.gradeEvidence?.search &&
+      result.phase !== "verification" && result.phase !== "complete");
+  }
+
   private async run(view: RoomView, kind: RoomSearchKind = "primary") {
     const alternate = kind === "alternate";
     if (alternate ? !this.canFindAlternate(view) : this.seatStatus(view) !== "ready" || view.settings.targetSeatId === null) return;
@@ -510,8 +525,11 @@ class OnlineRoom extends LitElement {
           revision: view.revision, runId: crypto.randomUUID(), searchStrategy: view.newRunSearchStrategy,
         }, scope);
       }
+      if (active.run && roomCheckpoint(active.run, kind)?.searchControl?.state === "paused") {
+        active = await this.room.mutate("/resume-search", "POST", roomSearchStamp(active.run, kind), scope);
+      }
       const run = active.run;
-      const checkpoint = alternate ? run?.alternate : run;
+      const checkpoint = roomCheckpoint(run, kind);
       if (scope.aborted || !run || !checkpoint || checkpoint.complete) return;
       const { work } = checkpoint;
       const { id, revision, searchStrategy } = run,
@@ -519,12 +537,17 @@ class OnlineRoom extends LitElement {
         { signal } = controller;
       const calculation = new RequestScope();
       const workerSignal = calculation.begin(signal);
-      const pause = () => calculation.cancel();
-      this.search = { kind, id, revision, controller, pause };
+      let pauseRequested = false;
+      const pause = () => {
+        pauseRequested = true;
+        calculation.cancel();
+      };
+      const stamp = roomSearchStamp(run, kind);
+      this.search = { kind, id, revision, epoch: stamp.searchEpoch, controller, pause };
       this.requestUpdate();
       const stop = () => controller.abort();
       scope.addEventListener("abort", stop, { once: true });
-      const progress = this.room.progressWriter(run, signal, pause, alternate);
+      const progress = this.room.progressWriter(run, signal, () => calculation.cancel(), alternate);
       try {
         try {
           const { players, runId, revision: inputRevision, targetPlayerIndex, searchStrategy: inputStrategy } =
@@ -542,11 +565,53 @@ class OnlineRoom extends LitElement {
           if (!workerSignal.aborted) throw e;
         }
         await progress.flush();
+        const current = this.room.view;
+        const accepted = roomCheckpoint(current?.run, kind);
+        if (pauseRequested && !signal.aborted && current?.run?.id === id && current.run.revision === revision && accepted &&
+          this.hasCheckableTeam(current, accepted)) {
+          await this.room.mutate("/pause-search", "POST", { ...stamp, work: accepted.work }, scope);
+        }
       } finally {
         scope.removeEventListener("abort", stop);
         controller.abort();
         calculation.cancel();
         if (this.search?.controller === controller) this.search = undefined;
+        if (!scope.aborted) void this.room.sync();
+      }
+    });
+  }
+
+  private async checkCurrent(view: RoomView, kind: RoomSearchKind) {
+    const run = view.run;
+    const checkpoint = roomCheckpoint(run, kind);
+    if (!run || !view.host || checkpoint?.searchControl?.state !== "paused" || !this.hasCheckableTeam(view, checkpoint)) return;
+    const stamp = { ...roomSearchStamp(run, kind), work: checkpoint.work };
+    await this.action(async (scope) => {
+      const active = await this.room.mutate("/check-current", "POST", stamp, scope);
+      const accepted = roomCheckpoint(active.run, kind);
+      const check = accepted?.currentCheck;
+      const shown = roomCheckpoint(this.room.view?.run, kind);
+      if (scope.aborted || !check || check.verification || !accepted?.result?.teams ||
+        shown?.searchControl?.state !== "paused" || shown.searchControl.epoch !== stamp.searchEpoch ||
+        shown.currentCheck?.id !== check.id || shown.currentCheck.verification) return;
+      const controller = new AbortController();
+      const { signal } = controller;
+      const stop = () => controller.abort();
+      scope.addEventListener("abort", stop, { once: true });
+      this.checking = { kind, id: check.id, controller };
+      this.requestUpdate();
+      try {
+        const { players, runId, revision, targetPlayerIndex, searchStrategy } = await this.room.inputs(signal, stamp.searchStrategy);
+        if (runId !== stamp.runId || revision !== stamp.revision || searchStrategy !== stamp.searchStrategy)
+          throw new RoomRequestError("stale_run", "Changed room");
+        const { verifyRoomTeams } = await import("../../lib/team-builder/cooperative-room");
+        const verification = await verifyRoomTeams(this.builder.publicData!, active.settings, players, accepted.result.teams, signal, targetPlayerIndex);
+        await this.room.mutate("/check-current-result", "PUT", { ...stamp, checkId: check.id, verification }, signal);
+      } catch (error) {
+        if (!signal.aborted) throw error;
+      } finally {
+        scope.removeEventListener("abort", stop);
+        this.checking = undefined;
         if (!scope.aborted) void this.room.sync();
       }
     });
@@ -1167,7 +1232,7 @@ class OnlineRoom extends LitElement {
 
   private result(view: RoomView, status: SeatStatus, kind: RoomSearchKind = "primary") {
     const alternate = kind === "alternate";
-    const run = alternate ? view.run?.alternate : view.run;
+    const run = roomCheckpoint(view.run, kind);
     if (!run) return nothing;
     const prefix = alternate ? "tb-room-alternate-" : "tb-room-";
     const result = run.result;
@@ -1178,7 +1243,8 @@ class OnlineRoom extends LitElement {
     const targetSeat = view.settings.targetSeatId;
     const targetIndex = targetSeat == null ? -1 : view.seats.findIndex(({ id }) => id === targetSeat);
     const targetTeam = result?.teams?.[targetIndex];
-    const rewards = result?.teams?.map(team => team.reward);
+    const manual = run.currentCheck;
+    const rewards = manual?.searchRewards ?? result?.teams?.map(team => team.reward);
     const total = (rows?: (RoomReward | undefined)[]) => {
       const present = rows?.filter(reward => reward !== undefined);
       return present?.length ? present.reduce((sum, reward) => ({
@@ -1218,16 +1284,24 @@ class OnlineRoom extends LitElement {
     };
     const ss = view.settings.objective === "ssRate";
     const grade = view.settings.gradeRequirement;
-    const searchGrade = result?.gradeEvidence?.search;
-    const verification = result?.gradeEvidence?.verification;
-    const checking = !verification && result?.verificationSamples;
+    const searchGrade = manual?.search ?? result?.gradeEvidence?.search;
+    const automatic = result?.gradeEvidence?.verification;
+    const verification = automatic ?? manual?.verification;
+    const checking = !automatic && result?.verificationSamples;
     const verificationTotal = total(verification?.rewards);
     const verifiedTarget = verification?.rewards?.[targetIndex] ?? verificationTotal;
+    const gradeOutcome = (sample: RoomGradeSample, requirement: RoomGradeRequirement) => belowGrade(sample, requirement)
+      ? this.t("gradeCheckFailed", "Independent check below target")
+      : this.t("gradeCheckPassed", "Independent check passed");
+    const manualStatus = grade && manual && (manual.verification
+      ? gradeOutcome(manual.verification, grade)
+      : this.checking?.kind === kind ? this.t("gradeChecking", "Verifying selected teams")
+        : this.t("currentCheckPending", "Verification pending"));
+    const canCheck = view.host && run.searchControl?.state === "paused" &&
+      !(manual?.verification && manual.work === run.work);
     const gradeStatus = grade && (
-      verification
-        ? belowGrade(verification, grade)
-          ? this.t("gradeCheckFailed", "Independent check below target")
-          : this.t("gradeCheckPassed", "Independent check passed")
+      automatic
+        ? gradeOutcome(automatic, grade)
         : result?.phase === "verification" ? this.t("gradeChecking", "Verifying selected teams")
         : !searchGrade ? alternate
           ? run.complete ? this.t("alternateNone", "No different qualifying team") : this.t("alternateNoneYet", "No different qualifying team yet")
@@ -1271,7 +1345,10 @@ class OnlineRoom extends LitElement {
                 <dd data-room-metric="grade-verification-progress">${format(checking.completed)} / ${format(checking.total)}</dd>
               ` : html`
                 <dt>${this.t("gradeCheckSamples", "Independent samples reaching {rank}", { rank: roomRankName(grade.minimumRank) })}</dt>
-                <dd data-room-metric="grade-verification">${gradeCount(verification)}</dd>
+                <dd class=${manualStatus ? "cluster" : nothing}>
+                  <span data-room-metric="grade-verification">${gradeCount(verification)}</span>
+                  ${manualStatus ? html`<span class="muted" role="status" data-room-current-check-status>${manualStatus}</span>` : nothing}
+                </dd>
               `}
             </dl>` : nothing}
         </div>
@@ -1288,6 +1365,8 @@ class OnlineRoom extends LitElement {
           content: rewardRows(verification!.rewards!, verificationTotal),
         }) : nothing}
         ${(alternate || !view.run?.alternate) ? this.alternateAction(view) : nothing}
+        ${canCheck ? this.button("check-current", this.t("checkCurrent", "Verify current teams"),
+          () => this.checkCurrent(view, kind), this.busy || !!this.room.failure) : nothing}
         ${myTeam ? this.resultTeam(myTeam, view.seatId, format(myTeam.meanScore), alternate,
           () => this.saveRecommendation(view, myTeam)) : nothing}
         ${myTeam && result && meanScore !== null && (ss || view.settings.event || targetTeam) ? html`

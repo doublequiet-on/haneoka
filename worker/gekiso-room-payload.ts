@@ -1,9 +1,9 @@
 // L3 — GEB
 // Input: Room settings, seat inventory or public solver progress from a browser.
-// Output: Accept room settings, player inputs and run results, including exact search counts and separate verification progress.
+// Output: Accept room settings, player inputs, search progress and independent locked-team verification receipts.
 // Pos: [Map](L2.md); validated before the Durable Object persists any player data.
 // Effects/Dependencies: Validates JSON values without reading storage or making requests.
-import type { RoomSettings } from "../src/lib/team-builder/room-settings";
+import { roomVerificationSampleCount, type RoomSettings } from "../src/lib/team-builder/room-settings";
 type JsonObject = Record<string, unknown>;
 type Check = (value: unknown) => boolean;
 type Fields = Record<string, Check>;
@@ -143,10 +143,16 @@ const publicTeam = (event: boolean) => shape({
   ...(event ? { reward } : {}),
 });
 type GradeCount = { hits: number; total: number };
+type SeatReward = { boost: number; points: number; badges: number; cp: number; pointsBonus: number; badgeBonus: number };
+type CheckedGrade = GradeCount & { rewards: SeatReward[]; rateWilson95?: [number, number] };
+export type CurrentCheck = {
+  id: string; work: number; search: GradeCount; searchRewards: SeatReward[]; verification: CheckedGrade | null;
+};
 type CombinationCount = number | string;
 type SeatFormation = { leader: number; members: number[]; snaps: (number | null)[] };
 export type RoomResultPayload = {
-  teams: SeatFormation[] | null;
+  phase: string;
+  teams: (SeatFormation & { reward?: SeatReward })[] | null;
   sampleCount: number;
   gradeEvidence?: { search: GradeCount | null; verification: GradeCount | null };
   candidateCounts?: number[];
@@ -157,8 +163,8 @@ export type RoomResultPayload = {
 
 const combinationCount: Check = (v) => integer()(v) || (typeof v === "string" && /^\d{1,64}$/u.test(v));
 const verificationSamples = shape({ completed: integer(0, 4096), total: integer(1, 4096) });
-const gradeCount = (optional?: Fields): Check => {
-  const counts = shape({ hits: integer(0, 4096), total: integer(1, 4096) }, optional);
+const gradeCount = (optional?: Fields, required?: Fields): Check => {
+  const counts = shape({ hits: integer(0, 4096), total: integer(1, 4096), ...required }, optional);
   return (v) => {
     if (!counts(v)) return false;
     const { hits, total } = v as GradeCount;
@@ -172,6 +178,13 @@ const gradeEvidence = (seats: number) => shape({
   search: nullable(searchGrade),
   verification: nullable(gradeCount({ rewards: list(reward, seats), rateWilson95: wilson95 })),
 });
+
+export function validCurrentVerification(v: unknown, rewards: SeatReward[]): v is CheckedGrade {
+  if (!gradeCount({ rateWilson95: wilson95 }, { rewards: list(reward, rewards.length) })(v)) return false;
+  const verification = v as CheckedGrade;
+  return verification.total === roomVerificationSampleCount &&
+    verification.rewards.every((row, index) => row.boost === rewards[index]!.boost);
+}
 
 export function validRoomResult(v: unknown, seats: number, settings: RoomSettings, complete: boolean): v is RoomResultPayload {
   const event = settings.event !== undefined;

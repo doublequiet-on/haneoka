@@ -2279,6 +2279,8 @@
       "gradeChecking": "選出した編成を検証中",
       "gradeCheckPassed": "独立検証で目標達成",
       "gradeCheckFailed": "独立検証で目標未達成",
+      "checkCurrent": "現在の編成を検証",
+      "currentCheckPending": "検証結果待ち",
       "primaryFormation": "第1候補",
       "alternateFormation": "代替候補",
       "findAlternate": "代替候補を探す",

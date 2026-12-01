@@ -2279,6 +2279,8 @@
       "gradeChecking": "正在复验入选队伍",
       "gradeCheckPassed": "独立复验达标",
       "gradeCheckFailed": "独立复验未达标",
+      "checkCurrent": "复验当前队伍",
+      "currentCheckPending": "复验待完成",
       "primaryFormation": "首选阵容",
       "alternateFormation": "备选阵容",
       "findAlternate": "查找备选",

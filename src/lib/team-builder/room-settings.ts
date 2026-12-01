@@ -5,6 +5,7 @@
 // Effects/Dependencies: No dependencies or side effects.
 export const rewardRoomSearchStrategy = "rewardProbesV1";
 export const roomSearchStrategyHeader = "X-Haneoka-Room-Search-Strategy";
+export const roomVerificationSampleCount = 64;
 export type RoomSearchStrategy = typeof rewardRoomSearchStrategy;
 
 export type RoomRewardObjective = "eventPoints" | "eventBadges";

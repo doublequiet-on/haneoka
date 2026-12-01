@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Same-origin /api/gekiso-rooms/:id requests with a per-seat bearer secret.
-// Output: Current round, seats, submissions, primary and alternate results, and host inputs and strategy bound to a run.
+// Output: Current round, seats, primary and alternate checkpoints, paused-team checks, and host inputs bound to a run.
 // Pos: [Map](L2.md); one SQLite Durable Object owns each room and expires it after 24 idle hours.
 // Effects/Dependencies: Reads bounded JSON bodies, persists seats and results in Durable Object storage, and schedules expiry.
 import { DurableObject } from "cloudflare:workers";
@@ -8,8 +8,8 @@ import { readTeamBody, teamSameOrigin } from "./team-inventory";
 import { rewardRoomSearchStrategy, roomSearchStrategyHeader, type RoomSearchStrategy,
   type RoomSettings } from "../src/lib/team-builder/room-settings";
 import {
-  sameRoomFormation, validRoomDifficulties, validRoomMissions, validRoomPlayer, validRoomResult, validRoomSettings,
-  type RoomResultPayload,
+  sameRoomFormation, validCurrentVerification, validRoomDifficulties, validRoomMissions, validRoomPlayer,
+  validRoomResult, validRoomSettings, type CurrentCheck, type RoomResultPayload,
 } from "./gekiso-room-payload";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -27,6 +27,10 @@ const METHODS: Record<string, string> = {
   progress: "PUT",
   "alternate-start": "POST",
   "alternate-progress": "PUT",
+  "pause-search": "POST",
+  "resume-search": "POST",
+  "check-current": "POST",
+  "check-current-result": "PUT",
   leave: "POST",
 };
 const json = (value: unknown, status = 200) =>
@@ -84,6 +88,8 @@ type RoomRow = RunRow & {
   alternate_result: string | null;
 };
 type SeatRow = { id: number; version: number };
+type Kind = "primary" | "alternate";
+type ControlRow = { kind: Kind; epoch: number; state: "active" | "paused"; check_data: string | null };
 type Body = Record<string, unknown>;
 const only = (body: Body, ...keys: string[]) =>
   Object.keys(body).length === keys.length && keys.every((key) => Object.hasOwn(body, key));
@@ -91,6 +97,8 @@ const only = (body: Body, ...keys: string[]) =>
 const advancesRun = (current: RunRow, work: number, complete: boolean) =>
   !current.complete && (work > current.work || (work === current.work && (complete || current.result === null)));
 const supportsRewardStrategy = ({ objective }: RoomSettings) => objective === "eventPoints" || objective === "eventBadges";
+const checkable = (result: RoomResultPayload) => result.phase !== "verification" && result.phase !== "complete" &&
+  !result.verificationSamples && !!result.gradeEvidence?.search && !!result.teams;
 
 export class GekisoRoom extends DurableObject<Env> {
   private get sql() {
@@ -113,6 +121,8 @@ export class GekisoRoom extends DurableObject<Env> {
     this.sql.exec("CREATE TABLE IF NOT EXISTS round_config (id INTEGER PRIMARY KEY CHECK(id=1), number INTEGER NOT NULL, difficulties TEXT NOT NULL)");
     this.sql.exec(`CREATE TABLE IF NOT EXISTS alternate_run (
       run TEXT PRIMARY KEY, work INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0, result TEXT)`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS search_control (
+      kind TEXT PRIMARY KEY, epoch INTEGER NOT NULL, state TEXT NOT NULL, check_data TEXT)`);
     if (!this.sql.exec("SELECT 1 FROM pragma_table_info('room') WHERE name='search_strategy'").toArray().length) {
       this.sql.exec("ALTER TABLE room ADD COLUMN search_strategy TEXT");
     }
@@ -149,6 +159,7 @@ export class GekisoRoom extends DurableObject<Env> {
   }
   private invalidate() {
     this.sql.exec("DELETE FROM alternate_run");
+    this.sql.exec("DELETE FROM search_control");
     this.sql.exec("UPDATE room SET revision=revision+1, run=NULL, work=0, complete=0, result=NULL, search_strategy=NULL");
   }
   private clear() {
@@ -157,11 +168,20 @@ export class GekisoRoom extends DurableObject<Env> {
     this.sql.exec("DELETE FROM departed");
     this.sql.exec("DELETE FROM round_config");
     this.sql.exec("DELETE FROM alternate_run");
+    this.sql.exec("DELETE FROM search_control");
   }
   private view(roomId: string, seatId: number) {
     const row = this.room()!;
     const settings: RoomSettings = JSON.parse(row.settings);
     const newRunSearchStrategy = supportsRewardStrategy(settings) ? rewardRoomSearchStrategy : undefined;
+    const controls = row.run ? this.sql.exec<ControlRow>("SELECT * FROM search_control").toArray() : [];
+    const checkpointControl = (kind: Kind) => {
+      const control = controls.find(c => c.kind === kind);
+      return control && {
+        searchControl: { epoch: control.epoch, state: control.state },
+        ...(control.check_data ? { currentCheck: JSON.parse(control.check_data) } : {}),
+      };
+    };
     return json({
       roomId,
       settings,
@@ -179,10 +199,12 @@ export class GekisoRoom extends DurableObject<Env> {
             complete: !!row.complete,
             result: row.result ? JSON.parse(row.result) : null,
             searchStrategy: row.search_strategy ?? undefined,
+            ...checkpointControl("primary"),
             ...(row.alternate_run !== null ? { alternate: {
               work: row.alternate_work,
               complete: !!row.alternate_complete,
               result: row.alternate_result ? JSON.parse(row.alternate_result) : null,
+              ...checkpointControl("alternate"),
             } } : {}),
           }
         : null,
@@ -210,6 +232,60 @@ export class GekisoRoom extends DurableObject<Env> {
     }
     if (!this.ensureSchema(action === "create")) return action === "leave" ? json({ left: true }) : missing();
     return this.ctx.storage.transactionSync(() => this.apply(roomId, action, digest, body));
+  }
+
+  private controlSearch(roomId: string, action: string, body: Body, runKeys: string[], kind: Kind, current: RunRow,
+    control: ControlRow | undefined, settings: RoomSettings): Response {
+    const report = action === "check-current-result";
+    const resume = action === "resume-search";
+    const keys = [...runKeys, "kind", ...(resume ? [] : ["work"]), ...(report ? ["checkId", "verification"] : [])];
+    if (!only(body, ...keys) || (!resume && (typeof body.work !== "number" || !Number.isSafeInteger(body.work) || body.work < 0)) ||
+        (report && (typeof body.checkId !== "string" || !UUID.test(body.checkId)))) return invalid();
+
+    const epoch = control?.epoch ?? 0;
+    const expected = body.searchEpoch ?? 0;
+    const view = () => this.view(roomId, 1);
+    if (resume || action === "pause-search") {
+      const state = resume ? "active" : "paused";
+      if (!resume && (body.work as number) > current.work) return staleRun();
+      if (control?.state === state && (expected === epoch || expected === epoch - 1)) return view();
+      if (expected !== epoch) return staleRun();
+      if (resume) {
+        if (!control) return staleRun();
+        const check: CurrentCheck | null = control.check_data && JSON.parse(control.check_data);
+        this.sql.exec("UPDATE search_control SET epoch=epoch+1, state='active', check_data=? WHERE kind=?",
+          check?.verification ? control.check_data : null, kind);
+      } else {
+        const result: RoomResultPayload | null = current.result && JSON.parse(current.result);
+        if (current.complete || !settings.gradeRequirement || !result || !checkable(result)) return view();
+        this.sql.exec(`INSERT INTO search_control(kind,epoch,state) VALUES(?,1,'paused')
+          ON CONFLICT(kind) DO UPDATE SET epoch=epoch+1, state='paused'`, kind);
+      }
+      return view();
+    }
+
+    if (control?.state !== "paused" || expected !== epoch || current.work !== body.work) return staleRun();
+    const check: CurrentCheck | null = control.check_data && JSON.parse(control.check_data);
+    if (report) {
+      if (!check || check.work !== current.work || body.checkId !== check.id) return staleRun();
+      if (!validCurrentVerification(body.verification, check.searchRewards)) return invalid();
+      if (check.verification) return view();
+      check.verification = body.verification;
+      this.sql.exec("UPDATE search_control SET check_data=? WHERE kind=?", JSON.stringify(check), kind);
+    } else {
+      if (check?.work === current.work) return view();
+      const result: RoomResultPayload = JSON.parse(current.result!);
+      const searchRewards = result.teams!.map(t => t.reward!);
+      const boosts = this.sql.exec<{ boost: number }>(
+        "SELECT COALESCE(json_extract(player,'$.boost'),?) AS boost FROM seats ORDER BY id", settings.event!.boost,
+      ).toArray();
+      if (searchRewards.some((reward, index) => reward.boost !== boosts[index]!.boost)) return invalid();
+      const started: CurrentCheck = {
+        id: crypto.randomUUID(), work: current.work, search: result.gradeEvidence!.search!, searchRewards, verification: null,
+      };
+      this.sql.exec("UPDATE search_control SET check_data=? WHERE kind=?", JSON.stringify(started), kind);
+    }
+    return view();
   }
 
   private apply(roomId: string, action: string, digest: string, body: Body): Response {
@@ -322,7 +398,9 @@ export class GekisoRoom extends DurableObject<Env> {
         this.invalidate();
       }
     }
-    if (action === "start" || action === "progress" || action === "inputs" ||
+    const controlsSearch = action === "pause-search" || action === "resume-search" ||
+      action === "check-current" || action === "check-current-result";
+    if (controlsSearch || action === "start" || action === "progress" || action === "inputs" ||
         action === "alternate-start" || action === "alternate-progress") {
       if (seat.id !== 1) return fail(403, "host_required", "Only the host can compute for the room");
       const searchStrategy = room.search_strategy ?? undefined;
@@ -359,8 +437,20 @@ export class GekisoRoom extends DurableObject<Env> {
           this.sql.exec("INSERT OR IGNORE INTO alternate_run(run) VALUES(?)", room.run);
           return this.view(roomId, seat.id);
         }
-        const alternate = action === "alternate-progress";
+        if (controlsSearch && body.kind !== "primary" && body.kind !== "alternate") return invalid();
+        const alternate = action === "alternate-progress" || (controlsSearch && body.kind === "alternate");
         if (alternate && room.alternate_run === null) return alternateUnavailable();
+        const kind = alternate ? "alternate" : "primary";
+        const current = alternate
+          ? { work: room.alternate_work, complete: room.alternate_complete, result: room.alternate_result } : room;
+        const control = this.sql.exec<ControlRow>("SELECT * FROM search_control WHERE kind=?", kind).toArray()[0];
+        if (Object.hasOwn(body, "searchEpoch")) {
+          if (typeof body.searchEpoch !== "number" || !Number.isSafeInteger(body.searchEpoch) || body.searchEpoch < 1)
+            return invalid();
+          runKeys.push("searchEpoch");
+        }
+        if (controlsSearch) return this.controlSearch(roomId, action, body, runKeys, kind, current, control, settings);
+        if (control?.state === "paused" || body.searchEpoch !== control?.epoch) return staleRun();
         if (
           !only(body, ...runKeys, "work", "complete", "result") ||
           typeof body.work !== "number" ||
@@ -375,9 +465,12 @@ export class GekisoRoom extends DurableObject<Env> {
           if (sameRoomFormation(primary.teams!, body.result.teams)) return invalid();
         }
         // Retries and two host tabs may report an older checkpoint. Keep the furthest accepted one.
-        const current = alternate
-          ? { work: room.alternate_work, complete: room.alternate_complete, result: room.alternate_result } : room;
-        if (advancesRun(current, body.work, body.complete))
+        if (advancesRun(current, body.work, body.complete)) {
+          if (control?.check_data) {
+            const previous: RoomResultPayload = JSON.parse(current.result!);
+            if (body.complete || !checkable(body.result) || !sameRoomFormation(previous.teams!, body.result.teams!))
+              this.sql.exec("UPDATE search_control SET check_data=NULL WHERE kind=?", kind);
+          }
           this.sql.exec(
             alternate
               ? "UPDATE alternate_run SET work=?, complete=?, result=? WHERE run=?"
@@ -387,6 +480,7 @@ export class GekisoRoom extends DurableObject<Env> {
             JSON.stringify(body.result),
             body.runId,
           );
+        }
       }
     }
     return this.view(roomId, seat.id);
