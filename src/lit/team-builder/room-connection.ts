@@ -1,6 +1,6 @@
 // L3 — GEB
 // Input: Room URL, this browser's seat token and the room service responses.
-// Output: Current room view including each seat’s submitted difficulty, the caller’s input and host checkpoints.
+// Output: Current round, seat readiness, the caller’s input and host solver inputs with the target player index.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
 // Effects/Dependencies: Stores seat credentials locally; polls the service and cancels stale requests.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint } from "../../lib/team-builder/cooperative-room";
@@ -11,6 +11,7 @@ export interface RoomView {
   seatId: number;
   host: boolean;
   revision: number;
+  round: number;
   seats: { id: number; ready: boolean; version: number; difficulty?: number | null }[];
   run:
     | ({ id: string; revision: number } & Omit<RoomCheckpoint, "result"> & { result: RoomCheckpoint["result"] | null })
@@ -200,7 +201,7 @@ export class RoomConnection {
     return this.request<{ version: number; player: RoomPlayer | null }>("/submission", "GET", undefined, signal);
   }
   inputs(signal: AbortSignal) {
-    return this.request<{ revision: number; runId: string; players: RoomPlayer[] }>(
+    return this.request<{ revision: number; runId: string; players: RoomPlayer[]; targetPlayerIndex?: number }>(
       "/inputs",
       "GET",
       undefined,

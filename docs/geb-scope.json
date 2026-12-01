@@ -206,6 +206,7 @@
     "worker/gekiso-room-payload.ts",
     "worker/gekiso-room.ts",
     "src/lib/team-builder/cooperative-room.ts",
+    "src/lib/team-builder/room-settings.ts",
     "src/lit/team-builder/room-connection.ts",
     "src/lit/team-builder/online-room.ts",
     "src/lit/ui/browse.ts",

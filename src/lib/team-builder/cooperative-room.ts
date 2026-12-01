@@ -9,25 +9,16 @@ import { fetchTeamBuilderData } from "./data/fetch";
 import type { ConstraintInput, SongRef, TeamSpec } from "./engine/api";
 import type { MemberInput, PlayerInput, SnapInput, UnknownPolicy } from "./engine/box";
 import { EngineClient } from "./engine/client";
+import type { RoomEvent, RoomRewardObjective, RoomSettings } from "./room-settings";
 import { readSkillRoleLimits } from "./skill-roles";
 import { engineInputs, type BoxView, type OwnedMember, type OwnedSnap } from "./sync/box-view";
 
-export type RoomRewardObjective = "eventPoints" | "eventBadges";
-export type RoomEvent = { eventId: number; boost: number };
+export type { RoomEvent, RoomRewardObjective, RoomSettings } from "./room-settings";
 export type EventRoomDraft = { event: RoomEvent; objective: RoomRewardObjective; songs: SongRef[] };
 export type RoomReward = {
   points: number; badges: number; cp: number; boost: number; pointsBonus: number; badgeBonus: number;
 };
 
-export interface RoomSettings {
-  server: "jp" | "intl";
-  releaseId: string;
-  sourceId?: string;
-  song: SongRef;
-  objective: "meanScore" | "ssRate" | RoomRewardObjective;
-  event?: RoomEvent;
-  sampling?: { seed: number; count: number; skillOrders: "fixed" | "uniform" };
-}
 export interface RoomPlayerOptions {
   difficulty: number;
   boost?: number;
