@@ -2,9 +2,9 @@
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
 // Output: Invitation, local draft and submitted seat status, host search, per-seat scores and event rewards.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
-// Effects/Dependencies: Only an explicit submission shares the current player's calculation input.
+// Effects/Dependencies: Explicit submission shares calculation input; saving a recommendation adds a copy to the submitting account's Box.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
-import { teamFormation } from "./results";
+import { saveFormation, saveFormationCopyButton, teamFormation } from "./results";
 import { LazyImages } from "../ui/lazy-images";
 import { modal } from "../ui/modal";
 import { accordion } from "../ui/accordion";
@@ -40,6 +40,7 @@ const freshDraft = (h: TeamBuilder): SeatDraft => {
   };
 };
 const draftKey = (id: string) => "haneoka.gekiso-room.conditions." + id;
+const submittedBoxKey = (id: string) => "haneoka.gekiso-room.submitted-box." + id;
 
 class OnlineRoom extends LitElement {
   private readonly images = new LazyImages();
@@ -394,12 +395,15 @@ class OnlineRoom extends LitElement {
   private async submit(view: RoomView) {
     await this.action(async (signal) => {
       const draft = this.draft;
+      const owner = this.builder.checkpointOwner;
       const player = this.seatPlayer(view);
       const response = await this.room.mutate("/seat", "PUT", { version: this.ownSeat(view).version, player }, signal);
       if (!signal.aborted) {
         const key = draftKey(response.roomId);
         if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(draft));
-        this.submitted = { version: this.ownSeat(response).version, input: JSON.stringify(player), difficulty: player.difficulty };
+        const { version } = this.ownSeat(response);
+        localStorage.setItem(submittedBoxKey(response.roomId), version + ":" + owner);
+        this.submitted = { version, input: JSON.stringify(player), difficulty: player.difficulty };
         this.seatEditor = undefined;
         this.requestUpdate();
       }
@@ -472,6 +476,7 @@ class OnlineRoom extends LitElement {
   }
   private clearRoom() {
     localStorage.removeItem(draftKey(this.room.id));
+    localStorage.removeItem(submittedBoxKey(this.room.id));
     this.room.forget();
     this.navigate("");
   }
@@ -697,12 +702,32 @@ class OnlineRoom extends LitElement {
     `;
   }
 
-  private resultTeam(team: NonNullable<RoomResult["teams"]>[number], seatId: number, own: boolean, score: string) {
+  private saveRecommendation(view: RoomView, team: NonNullable<RoomResult["teams"]>[number]) {
+    const { difficulty, version } = this.ownSeat(view);
+    const { builder, box } = this;
+    const stored = localStorage.getItem(submittedBoxKey(view.roomId));
+    const prefix = version + ":";
+    const matchingBox = stored?.startsWith(prefix)
+      ? stored === prefix + builder.checkpointOwner
+      : team.members.every(id => box.members.has(id)) && team.snaps.every(id => id === null || box.snaps.has(id));
+    if (view.settings.server !== builder.server || !matchingBox) {
+      snackbar(builder.common("tools.gachaHistory.cloudAccountMismatch", "Select the matching game account."), { error: true });
+      return;
+    }
+    const leader = team.members.indexOf(team.leader);
+    if (leader < 0 || difficulty == null) {
+      snackbar(builder.t("saveRejected", "That value cannot be saved."), { error: true });
+      return;
+    }
+    saveFormation(builder, { members: team.members, snaps: team.snaps, leader }, { songId: view.settings.song.songId, difficulty });
+  }
+
+  private resultTeam(team: NonNullable<RoomResult["teams"]>[number], seatId: number, score: string, save?: () => void) {
     const catalog = this.builder.catalog!;
     return html`
       <section class="stack stack--tight" data-room-team=${seatId}>
         <div class="row row--between row--wrap">
-          ${own
+          ${save
             ? html`<h2 class="detail-section-title detail-section-title--h2">${this.t("myTeam", "My team")}</h2>`
             : html`<h3 class="detail-section-title">${this.t("seat", "Seat {id}", { id: seatId })}</h3>`}
           <span class="tb-room-score">${this.t("meanSeat", "Personal mean score")} <strong>${score}</strong></span>
@@ -714,7 +739,10 @@ class OnlineRoom extends LitElement {
           snapGrowth: null,
         })),
           team.members.indexOf(team.leader), false)}
-        <span class="muted">${this.t("leader", "Leader")}${separator()}${catalog.cardName("members", team.leader)}</span>
+        <div class="row row--between row--wrap">
+          <span class="muted">${this.t("leader", "Leader")}${separator()}${catalog.cardName("members", team.leader)}</span>
+          ${save ? saveFormationCopyButton(this.builder, save) : nothing}
+        </div>
         ${accordion({
           id: "tb-room-team-" + seatId,
           label: this.t("cardList", "Cards by slot"),
@@ -802,7 +830,7 @@ class OnlineRoom extends LitElement {
                 : format(meanScore)}</strong>
             </div>` : html`<p>${run.complete ? this.t("none", "No legal room formation was found.") : phase}</p>`}
         </div>
-        ${myTeam ? this.resultTeam(myTeam, view.seatId, true, format(myTeam.meanScore)) : nothing}
+        ${myTeam ? this.resultTeam(myTeam, view.seatId, format(myTeam.meanScore), () => this.saveRecommendation(view, myTeam)) : nothing}
         ${myTeam && result && meanScore !== null && (ss || view.settings.event) ? html`
           <dl class="spec-list spec-list--numeric">
             ${ss ? html`
@@ -828,7 +856,7 @@ class OnlineRoom extends LitElement {
                 ? nothing : rewardRow(team.reward, view.seats[index]!.id))}
             </div>` : nothing}
             ${result.teams.map((team, index) => index === ownIndex
-              ? nothing : this.resultTeam(team, view.seats[index]!.id, false, format(team.meanScore)))}
+              ? nothing : this.resultTeam(team, view.seats[index]!.id, format(team.meanScore)))}
           </div>`,
         }) : nothing}
       </section>
