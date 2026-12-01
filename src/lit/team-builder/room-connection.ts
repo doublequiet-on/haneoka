@@ -2,7 +2,7 @@
 // Input: Room URL, this browser's seat token and the room service responses.
 // Output: Current round, seat readiness, frozen inputs and alternate source, and both search and manual verification streams.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
-// Effects/Dependencies: Stores seat credentials locally, polls the room and coalesces host checkpoints into serial writes.
+// Effects/Dependencies: Stores seat credentials locally, polls the room, serializes host checkpoints and coordinates alternate calculation across tabs with Web Locks.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint, RoomFormation, RoomGradeSample, RoomGradeVerification, RoomReward } from "../../lib/team-builder/cooperative-room";
 import { roomAlternateIdHeader, roomSearchStrategyHeader, type RoomSearchStrategy } from "../../lib/team-builder/room-settings";
 
@@ -251,6 +251,30 @@ export class RoomConnection {
     const view = await this.request<RoomView>(path, method, body, signal);
     if (!signal.aborted) this.accept(view, seq);
     return view;
+  }
+  async withAlternateCalculation(view: RoomView, signal: AbortSignal, calculate: (current: RoomView) => Promise<void>) {
+    const run = view.run, alternate = run?.alternate;
+    if (!view.host || !run || !alternate || alternate.complete) return;
+    const { searchEpoch, alternateId } = roomSearchStamp(run, "alternate");
+    const calculateCurrent = async () => {
+      if (signal.aborted) return;
+      const seq = ++this.requestNumber;
+      const fresh = await this.request<RoomView>("", "GET", undefined, signal);
+      if (signal.aborted) return;
+      this.accept(fresh, seq);
+      const current = this.view;
+      const currentRun = current?.run, currentAlternate = currentRun?.alternate;
+      if (!current?.host || current.roomId !== view.roomId || current.round !== view.round ||
+        currentRun?.id !== run.id || currentRun.revision !== run.revision || !currentAlternate || currentAlternate.complete ||
+        currentAlternate.source?.id !== alternateId || currentAlternate.searchControl?.epoch !== searchEpoch) return;
+      await calculate(current);
+    };
+    const locks = navigator.locks;
+    if (!locks) return calculateCurrent();
+    const name = `haneoka.gekiso-room.alternate.${view.roomId}.${run.revision}.${run.id}.${alternateId ?? "legacy"}`;
+    await locks.request(name, { ifAvailable: true }, async lock => {
+      if (lock) await calculateCurrent();
+    });
   }
   progressWriter(run: RoomRun, signal: AbortSignal, stopCalculation: () => void, alternate = false) {
     let pending: RoomCheckpoint | undefined;

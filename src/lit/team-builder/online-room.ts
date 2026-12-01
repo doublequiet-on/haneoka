@@ -546,63 +546,73 @@ class OnlineRoom extends LitElement {
           revision: view.revision, runId: crypto.randomUUID(), searchStrategy: view.newRunSearchStrategy,
         }, scope);
       }
-      if (active.run && roomCheckpoint(active.run, kind)?.searchControl?.state === "paused") {
-        active = await this.room.mutate("/resume-search", "POST", roomSearchStamp(active.run, kind), scope);
-      }
-      const run = active.run;
-      const checkpoint = roomCheckpoint(run, kind);
-      if (scope.aborted || !run || !checkpoint || checkpoint.complete) return;
-      const { work } = checkpoint;
-      const { id, revision, searchStrategy } = run,
-        controller = new AbortController(),
-        { signal } = controller;
-      const calculation = new RequestScope();
-      const workerSignal = calculation.begin(signal);
-      let pauseRequested = false;
-      const pause = () => {
-        pauseRequested = true;
-        calculation.cancel();
-      };
-      const stamp = roomSearchStamp(run, kind);
-      this.search = { kind, id, revision, epoch: stamp.searchEpoch, alternateId: stamp.alternateId, controller, pause };
-      this.requestUpdate();
-      const stop = () => controller.abort();
-      scope.addEventListener("abort", stop, { once: true });
-      const progress = this.room.progressWriter(run, signal, () => calculation.cancel(), alternate);
-      try {
-        try {
-          const excluded = alternate
-            ? run.alternate?.source?.teams ?? (run.complete ? run.result?.teams : undefined)
-            : undefined;
-          if (alternate && !excluded) throw new RoomRequestError("stale_run", "Changed room");
-          const { players, runId, revision: inputRevision, targetPlayerIndex, searchStrategy: inputStrategy, alternateId } =
-            await this.room.inputs(workerSignal, searchStrategy, stamp.alternateId);
-          if (runId !== id || inputRevision !== revision || inputStrategy !== searchStrategy || alternateId !== stamp.alternateId)
-            throw new RoomRequestError("stale_run", "Changed room");
-          const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
-          for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work,
-            workerSignal, targetPlayerIndex, excluded ?? undefined, searchStrategy)) {
-            if (workerSignal.aborted) break;
-            progress.offer(step);
-          }
-        } catch (e) {
-          if (!workerSignal.aborted) throw e;
-        }
-        await progress.flush();
-        const current = this.room.view;
-        const accepted = roomCheckpoint(current?.run, kind);
-        if (pauseRequested && !signal.aborted && current?.run?.id === id && current.run.revision === revision && accepted &&
-          this.hasCheckableTeam(current, accepted)) {
-          await this.room.mutate("/pause-search", "POST", { ...stamp, work: accepted.work }, scope);
-        }
-      } finally {
-        scope.removeEventListener("abort", stop);
-        controller.abort();
-        calculation.cancel();
-        if (this.search?.controller === controller) this.search = undefined;
-        if (!scope.aborted) void this.room.sync();
+      if (alternate) {
+        if (source && active.run?.alternate?.searchControl?.state === "paused") return;
+        await this.room.withAlternateCalculation(active, scope, current => this.calculateRoom(current, kind, scope));
+      } else {
+        await this.calculateRoom(active, kind, scope);
       }
     });
+  }
+
+  private async calculateRoom(active: RoomView, kind: RoomSearchKind, scope: AbortSignal) {
+    if (active.run && roomCheckpoint(active.run, kind)?.searchControl?.state === "paused") {
+      active = await this.room.mutate("/resume-search", "POST", roomSearchStamp(active.run, kind), scope);
+    }
+    const alternate = kind === "alternate";
+    const run = active.run;
+    const checkpoint = roomCheckpoint(run, kind);
+    if (scope.aborted || !run || !checkpoint || checkpoint.complete) return;
+    const { work } = checkpoint;
+    const { id, revision, searchStrategy } = run,
+      controller = new AbortController(),
+      { signal } = controller;
+    const calculation = new RequestScope();
+    const workerSignal = calculation.begin(signal);
+    let pauseRequested = false;
+    const pause = () => {
+      pauseRequested = true;
+      calculation.cancel();
+    };
+    const stamp = roomSearchStamp(run, kind);
+    this.search = { kind, id, revision, epoch: stamp.searchEpoch, alternateId: stamp.alternateId, controller, pause };
+    this.requestUpdate();
+    const stop = () => controller.abort();
+    scope.addEventListener("abort", stop, { once: true });
+    const progress = this.room.progressWriter(run, signal, () => calculation.cancel(), alternate);
+    try {
+      try {
+        const excluded = alternate
+          ? run.alternate?.source?.teams ?? (run.complete ? run.result?.teams : undefined)
+          : undefined;
+        if (alternate && !excluded) throw new RoomRequestError("stale_run", "Changed room");
+        const { players, runId, revision: inputRevision, targetPlayerIndex, searchStrategy: inputStrategy, alternateId } =
+          await this.room.inputs(workerSignal, searchStrategy, stamp.alternateId);
+        if (runId !== id || inputRevision !== revision || inputStrategy !== searchStrategy || alternateId !== stamp.alternateId)
+          throw new RoomRequestError("stale_run", "Changed room");
+        const { runRoomSearch } = await import("../../lib/team-builder/cooperative-room");
+        for await (const step of runRoomSearch(this.builder.publicData!, active.settings, players, work,
+          workerSignal, targetPlayerIndex, excluded ?? undefined, searchStrategy)) {
+          if (workerSignal.aborted) break;
+          progress.offer(step);
+        }
+      } catch (e) {
+        if (!workerSignal.aborted) throw e;
+      }
+      await progress.flush();
+      const current = this.room.view;
+      const accepted = roomCheckpoint(current?.run, kind);
+      if (pauseRequested && !signal.aborted && current?.run?.id === id && current.run.revision === revision && accepted &&
+        this.hasCheckableTeam(current, accepted)) {
+        await this.room.mutate("/pause-search", "POST", { ...stamp, work: accepted.work }, scope);
+      }
+    } finally {
+      scope.removeEventListener("abort", stop);
+      controller.abort();
+      calculation.cancel();
+      if (this.search?.controller === controller) this.search = undefined;
+      if (!scope.aborted) void this.room.sync();
+    }
   }
 
   private async checkCurrent(view: RoomView, kind: RoomSearchKind) {
@@ -610,7 +620,7 @@ class OnlineRoom extends LitElement {
     const checkpoint = roomCheckpoint(run, kind);
     if (!run || !view.host || checkpoint?.searchControl?.state !== "paused" || !this.hasCheckableTeam(view, checkpoint)) return;
     const stamp = { ...roomSearchStamp(run, kind), work: checkpoint.work };
-    await this.action(async (scope) => {
+    const verify = async (scope: AbortSignal) => {
       const active = await this.room.mutate("/check-current", "POST", stamp, scope);
       const accepted = roomCheckpoint(active.run, kind);
       const check = accepted?.currentCheck;
@@ -637,9 +647,17 @@ class OnlineRoom extends LitElement {
         if (!signal.aborted) throw error;
       } finally {
         scope.removeEventListener("abort", stop);
-        this.checking = undefined;
+        if (this.checking?.controller === controller) this.checking = undefined;
         if (!scope.aborted) void this.room.sync();
       }
+    };
+    await this.action(async (scope) => {
+      if (kind === "primary") return verify(scope);
+      await this.room.withAlternateCalculation(view, scope, async (current) => {
+        const alternate = current.run?.alternate;
+        const check = alternate?.currentCheck;
+        if (alternate?.work === stamp.work && !(check?.work === stamp.work && check.verification)) await verify(scope);
+      });
     });
   }
   private async leave() {
