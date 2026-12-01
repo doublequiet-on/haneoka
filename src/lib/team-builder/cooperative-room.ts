@@ -1,5 +1,5 @@
 // L3 — GEB
-// Input: 当前账号的持久卡库、每席编队和演奏条件、固定区服版本、可选活动奖励目标和逐席消耗、已保存的累计工作量。
+// Input: 当前账号的持久卡库、同一房间版本的有序席位与目标下标、演奏条件、固定区服版本、活动目标和逐席消耗、已保存的累计工作量。
 // Output: 玩家可提交的卡库、按席位排序的阵容、固定样本均分、SS 达标率或逐席奖励、可继续的整房进度。
 // Pos: [Map](L2-2.md)，激奏联机房与 Rust 联合搜索的浏览器接口。
 // Effects/Dependencies: 读取固定版本资料和谱面，独占一个引擎 Worker，取消时释放。
@@ -34,7 +34,10 @@ export interface RoomPlayer extends RoomPlayerOptions {
   snaps: SnapInput[];
   player: PlayerInput;
 }
-export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "sampling" | "event"> & { players: RoomPlayer[] };
+export type RoomSearchInput = Pick<RoomSettings, "song" | "objective" | "sampling" | "event"> & {
+  players: RoomPlayer[];
+  targetPlayerIndex?: number;
+};
 type Phase = "inventory" | "bounds" | "search" | "complete";
 export interface RoomSearchSlice {
   release: string;
@@ -146,7 +149,7 @@ function roomResult(slice: RoomSearchSlice, cards: { members: Map<string, number
 
 /** A new browser session reconstructs the native cursor from the same seat order and seed up to the saved unit count. */
 export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettings, players: RoomPlayer[], resumeWork: number,
-  signal: AbortSignal): AsyncGenerator<RoomCheckpoint> {
+  signal: AbortSignal, targetPlayerIndex?: number): AsyncGenerator<RoomCheckpoint> {
   throwIfAborted(signal);
   if (!Number.isSafeInteger(resumeWork) || resumeWork < 0) throw new Error("invalid-room-checkpoint");
   const pinned = await roomData(data, settings, signal);
@@ -159,7 +162,7 @@ export async function* runRoomSearch(data: TeamBuilderData, settings: RoomSettin
   try {
     const { song, objective, sampling, event } = settings;
     let work = 0;
-    let slice = await engine.roomSearchStart({ song, objective, ...(sampling ? { sampling } : {}), ...(event ? { event } : {}), players }, 0, 0);
+    let slice = await engine.roomSearchStart({ song, objective, targetPlayerIndex, sampling, event, players }, 0, 0);
     while (true) {
       throwIfAborted(signal);
       if (slice.release !== settings.releaseId) throw new Error("room-release-mismatch");
