@@ -2281,6 +2281,7 @@
         "waitJoin": "Waiting for a player to join",
         "otherTeams": "Other seats",
         "myTeam": "My team",
+        "saveDestination": "Save this team to {account}?",
         "playSettings": "Play settings",
         "lockedTeamChoice": "{team} (locked)",
         "advanced": "Advanced settings",

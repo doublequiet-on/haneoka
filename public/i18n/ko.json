@@ -2281,6 +2281,7 @@
         "waitJoin": "참가자를 기다리는 중",
         "otherTeams": "다른 자리",
         "myTeam": "내 편성",
+        "saveDestination": "이 편성을 {account} 계정에 저장할까요?",
         "playSettings": "플레이 설정",
         "lockedTeamChoice": "{team} (고정)",
         "advanced": "고급 설정",

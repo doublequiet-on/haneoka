@@ -2281,6 +2281,7 @@
         "waitJoin": "等待队员加入",
         "otherTeams": "其他席位",
         "myTeam": "我的阵容",
+        "saveDestination": "将这支队伍保存到「{account}」？",
         "playSettings": "演奏设置",
         "lockedTeamChoice": "{team}（锁定）",
         "advanced": "高级设置",

@@ -2,11 +2,12 @@
 // Input: Persistent local Box, release data, seat conditions and authenticated room state.
 // Output: Invitation, same-room rounds and target seat, submitted seat status, host search, per-seat scores and event rewards.
 // Pos: [Map](../L2-2.md); GEKISO section of the team builder.
-// Effects/Dependencies: Explicit submission shares calculation input; saving a recommendation adds a copy to the submitting account's Box.
+// Effects/Dependencies: Explicit submission shares calculation input. Saving a recommendation uses the local submission account or a confirmed destination for an older room.
 import { LitElement, html, nothing, type PropertyValues } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { saveFormation, saveFormationCopyButton, teamFormation } from "./results";
 import { LazyImages } from "../ui/lazy-images";
+import { gameToolAccountName } from "../game-tool-account-picker";
 import { modal } from "../ui/modal";
 import { accordion } from "../ui/accordion";
 import { choiceField, sectionHeading } from "./catalog";
@@ -21,8 +22,9 @@ import { songMissions } from "../../lib/catalog-filters";
 import { isReleasedContent } from "../../lib/content-release";
 import { snackbar } from "../../lib/snackbar";
 import { RequestScope } from "../../lib/request-scope";
-import { availableOnServer } from "../../lib/team-builder/song-comparison";
-import type { BoxView } from "../../lib/team-builder/sync/box-view";
+import { gameToolAccounts, legacyGameToolAccounts } from "../../lib/game-tool-account-store";
+import { availableOnServer, type Formation } from "../../lib/team-builder/song-comparison";
+import { engineInputs, type BoxView } from "../../lib/team-builder/sync/box-view";
 import { assertRoomRelease, exportRoomPlayer, type EventRoomDraft, type RoomPlayer, type RoomResult, type RoomSettings } from "../../lib/team-builder/cooperative-room";
 import type { TeamBuilder } from "../team-builder";
 import { RoomConnection, RoomRequestError, lastRoomId, roomIdValid, type RoomView } from "./room-connection";
@@ -33,6 +35,15 @@ type SeatStatus = "waiting" | "checking" | "pending" | "ready";
 type SeatDraft = { difficulty: number | null; just: number; great: number; missEvery: number; team: string; boost?: number };
 type RoomGoal = Pick<RoomSettings, "objective" | "targetSeatId">;
 type NextRoundDraft = { song: SongRef; goal: RoomGoal; goalRevision: number; expanded: boolean };
+type RoomTeamSave = { view: RoomView; owner: string; formation: Formation; song: SongRef };
+type SubmittedInventory = Pick<RoomPlayer, "members" | "snaps" | "player">;
+const inventorySignature = ({ members, snaps, player }: SubmittedInventory) => JSON.stringify({
+  members: [...members].sort((a, b) => a.cardId - b.cardId),
+  snaps: [...snaps].sort((a, b) => a.cardId - b.cardId),
+  player,
+}, (_, value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+  ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+  : value);
 const freshDraft = (h: TeamBuilder): SeatDraft => {
   const live = h.buildDrafts.live;
   return {
@@ -73,6 +84,7 @@ class OnlineRoom extends LitElement {
       this.seatEditor = undefined;
       this.cardDetails.clear();
       this.otherTeamsOpen = false;
+      this.confirmSave = undefined;
     }
     if (this.search && (run?.id !== this.search.id || run.revision !== this.search.revision || run.complete))
       this.search.controller.abort();
@@ -81,7 +93,7 @@ class OnlineRoom extends LitElement {
   private round?: number;
   private nextRoundDraft?: NextRoundDraft;
   private draft!: SeatDraft;
-  private submitted?: { version: number; input: string; difficulty: number; boost?: number };
+  private submitted?: { version: number; input: string; difficulty: number; boost?: number; inventory: SubmittedInventory };
   private seatEditor?: "closed" | "before-results" | "after-results";
   private loadingSubmission = false;
   private songId = 0;
@@ -96,6 +108,7 @@ class OnlineRoom extends LitElement {
   private cardDetails = new Set<number>();
   private otherTeamsOpen = false;
   private confirmLeave = false;
+  private confirmSave?: { save: RoomTeamSave; accountName: string };
   private workspace?: HTMLElement;
   private search?: { id: string; revision: number; controller: AbortController; pause: () => void };
   private songs?: { owner: TeamBuilder["publicData"]; catalog: TeamBuilder["catalog"]; charts: SongRef[] };
@@ -139,6 +152,7 @@ class OnlineRoom extends LitElement {
       this.cardDetails.clear();
       this.otherTeamsOpen = false;
       this.confirmLeave = false;
+      this.confirmSave = undefined;
       this.submitted = undefined;
       this.loadingSubmission = false;
       this.draft = freshDraft(this.builder);
@@ -382,7 +396,10 @@ class OnlineRoom extends LitElement {
 
   private rememberSubmission(version: number, player: RoomPlayer) {
     const { boost, ...input } = player;
-    this.submitted = { version, input: JSON.stringify(input), difficulty: player.difficulty, boost };
+    this.submitted = {
+      version, input: JSON.stringify(input), difficulty: player.difficulty, boost,
+      inventory: { members: player.members, snaps: player.snaps, player: player.player },
+    };
   }
 
   private refreshSubmission() {
@@ -833,14 +850,12 @@ class OnlineRoom extends LitElement {
 
   private saveRecommendation(view: RoomView, team: NonNullable<RoomResult["teams"]>[number]) {
     const { difficulty, version } = this.ownSeat(view);
-    const { builder, box } = this;
+    const { builder } = this;
     const stored = localStorage.getItem(submittedBoxKey(view.roomId));
     const prefix = version + ":";
-    const matchingBox = stored?.startsWith(prefix)
-      ? stored === prefix + builder.checkpointOwner
-      : team.members.every(id => box.members.has(id)) && team.snaps.every(id => id === null || box.snaps.has(id));
-    if (view.settings.server !== builder.server || !matchingBox) {
-      snackbar(builder.common("catalog.gachaHistory.cloudAccountMismatch", "Select the matching game account."), { error: true });
+    const owner = builder.checkpointOwner;
+    if (view.settings.server !== builder.server || stored?.startsWith(prefix) && stored !== prefix + owner) {
+      this.saveAccountMismatch();
       return;
     }
     const leader = team.members.indexOf(team.leader);
@@ -848,7 +863,72 @@ class OnlineRoom extends LitElement {
       snackbar(builder.t("saveRejected", "That value cannot be saved."), { error: true });
       return;
     }
-    saveFormation(builder, { members: team.members, snaps: team.snaps, leader }, { songId: view.settings.song.songId, difficulty });
+    const save = {
+      view, owner, formation: { members: team.members, snaps: team.snaps, leader },
+      song: { songId: view.settings.song.songId, difficulty },
+    };
+    if (stored === prefix + owner || this.matchesSingleLegacyBox(version)) {
+      this.writeRecommendation(save);
+      return;
+    }
+    this.confirmSave = { save, accountName: gameToolAccountName(builder.gameAccount!, this.locale) };
+    this.requestUpdate();
+  }
+
+  private matchesSingleLegacyBox(version: number) {
+    const { gameAccount, persistentView } = this.builder;
+    if (!gameAccount || !persistentView || this.submitted?.version !== version) return false;
+    const accounts = [...gameToolAccounts("team"), ...legacyGameToolAccounts("team", gameAccount)];
+    if (accounts.some(account => account.server === gameAccount.server && account.id !== gameAccount.id)) return false;
+    const box = { ...engineInputs(persistentView, true), player: persistentView.player };
+    return inventorySignature(box) === inventorySignature(this.submitted.inventory);
+  }
+
+  private saveAccountMismatch() {
+    snackbar(this.builder.common("catalog.gachaHistory.cloudAccountMismatch", "Select the matching game account."), { error: true });
+  }
+
+  private writeRecommendation({ view, owner, formation, song }: RoomTeamSave) {
+    const { builder } = this;
+    const current = this.room.view;
+    const { version } = this.ownSeat(view);
+    if (current?.roomId !== view.roomId || current.run?.id !== view.run?.id || this.ownSeat(current).version !== version) {
+      snackbar(this.failure("stale_run"), { error: true });
+      return;
+    }
+    const key = submittedBoxKey(view.roomId);
+    const prefix = version + ":";
+    const stored = localStorage.getItem(key);
+    if (builder.checkpointOwner !== owner || stored?.startsWith(prefix) && stored !== prefix + owner) {
+      this.saveAccountMismatch();
+      return;
+    }
+    localStorage.setItem(key, prefix + owner);
+    saveFormation(builder, formation, song);
+  }
+
+  private saveDialog() {
+    const confirmation = this.confirmSave;
+    if (!confirmation) return nothing;
+    const dismiss = () => {
+      this.confirmSave = undefined;
+      this.requestUpdate();
+    };
+    const title = this.t("saveDestination", "Save this team to {account}?", { account: confirmation.accountName });
+    return html`
+      <dialog class="dialog" aria-labelledby="tb-room-save-title" ${modal(dismiss)}>
+        <header class="dialog__header"><h2 id="tb-room-save-title">${title}</h2></header>
+        <footer class="dialog__actions">
+          <button class="button button--text" type="button" @click=${dismiss} autofocus>
+            ${this.builder.common("common.actions.cancel", "Cancel")}
+          </button>
+          ${saveFormationCopyButton(this.builder, () => {
+            dismiss();
+            this.writeRecommendation(confirmation.save);
+          })}
+        </footer>
+      </dialog>
+    `;
   }
 
   private resultTeam(team: NonNullable<RoomResult["teams"]>[number], seatId: number, score: string, save?: () => void) {
@@ -1141,7 +1221,7 @@ class OnlineRoom extends LitElement {
         </p>
       `;
     const view = this.room.view;
-    return view ? html`${this.active(view)}${this.leaveDialog(view)}` : this.lobby();
+    return view ? html`${this.active(view)}${this.leaveDialog(view)}${this.saveDialog()}` : this.lobby();
   }
 }
 if (!customElements.get("gekiso-online-room")) customElements.define("gekiso-online-room", OnlineRoom);
