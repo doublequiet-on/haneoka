@@ -2,7 +2,7 @@
 // Input: Room URL, this browser's seat token and the room service responses.
 // Output: Current round, seat readiness, frozen inputs and alternate source, and both search and manual verification streams.
 // Pos: [Map](../L2-2.md); network and recovery state for the co-op room panel.
-// Effects/Dependencies: Stores seat credentials locally, polls the room, serializes host checkpoints and coordinates alternate calculation across tabs with Web Locks.
+// Effects/Dependencies: Stores seat credentials locally, polls the room, serializes host checkpoints and queues alternate calculation across tabs with Web Locks.
 import type { RoomSettings, RoomPlayer, RoomCheckpoint, RoomFormation, RoomGradeSample, RoomGradeVerification, RoomReward } from "../../lib/team-builder/cooperative-room";
 import { roomAlternateIdHeader, roomSearchStrategyHeader, type RoomSearchStrategy } from "../../lib/team-builder/room-settings";
 
@@ -272,9 +272,7 @@ export class RoomConnection {
     const locks = navigator.locks;
     if (!locks) return calculateCurrent();
     const name = `haneoka.gekiso-room.alternate.${view.roomId}.${run.revision}.${run.id}.${alternateId ?? "legacy"}`;
-    await locks.request(name, { ifAvailable: true }, async lock => {
-      if (lock) await calculateCurrent();
-    });
+    await locks.request(name, { signal }, calculateCurrent);
   }
   progressWriter(run: RoomRun, signal: AbortSignal, stopCalculation: () => void, alternate = false) {
     let pending: RoomCheckpoint | undefined;
